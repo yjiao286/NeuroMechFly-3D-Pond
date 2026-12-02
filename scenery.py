@@ -46,29 +46,32 @@ _SHORE_FRAME = None
 def _shore_base():
     """静态有机池岸：96 个 (x, y, nx, ny, s)。
 
-    保证水线永远在游戏活动区(±545/±285)之外，同时形成自然湾曲。
+    采用超椭圆(p=3.5)叠加多频湾曲，彻底消除直边矩形泳池感；
+    同时保证全活动区(±545/±285)严格位于水线以内。
     """
     global _SHORE_BASE
     if _SHORE_BASE is None:
+        n = 96
+        rx, ry, p = 680.0, 396.0, 3.5
+        raw = []
+        for i in range(n):
+            s = i / n
+            th = s * math.tau
+            ct, st = math.cos(th), math.sin(th)
+            r_se = (abs(ct) ** p + abs(st) ** p) ** (-1.0 / p)
+            cove = (1.0
+                    - 0.024 * math.sin(th * 2.0 + 1.1)
+                    - 0.015 * math.sin(th * 5.0 + 3.4)
+                    - 0.008 * math.sin(th * 8.0 + 0.7))
+            raw.append((rx * r_se * cove * ct, ry * r_se * cove * st, s))
         pts = []
-        pw, ph = POND_W2, POND_H2
-        w, per = 2 * pw, 4 * pw + 4 * ph
-        for i in range(96):
-            s = i / 96
-            d = s * per
-            if d < w:
-                bx, by, nx, ny = -pw + d, -ph, 0, 1
-            elif d < w + 2 * ph:
-                bx, by, nx, ny = pw, -ph + (d - w), -1, 0
-            elif d < 2 * w + 2 * ph:
-                bx, by, nx, ny = pw - (d - w - 2 * ph), ph, 0, -1
-            else:
-                bx, by, nx, ny = -pw, ph - (d - 2 * w - 2 * ph), 1, 0
-            inset = (30 + 17 * math.sin(s * math.tau * 2 + 1.3)
-                     + 9 * math.sin(s * math.tau * 5 + 4.1)
-                     + 5 * math.sin(s * math.tau * 9 + 2.2))
-            inset = clamp(inset, 14, 56)
-            pts.append((bx + nx * inset, by + ny * inset, nx, ny, s))
+        for i in range(n):
+            x, y, s = raw[i]
+            xp, yp, _ = raw[(i - 1) % n]
+            xn, yn, _ = raw[(i + 1) % n]
+            tx, ty = xn - xp, yn - yp
+            L = math.hypot(tx, ty) or 1.0
+            pts.append((x, y, -ty / L, tx / L, s))
         _SHORE_BASE = pts
     return _SHORE_BASE
 
@@ -527,6 +530,20 @@ class LilyPad3D:
         self.drops = [(self.notch + random.uniform(0.9, 5.2),
                        random.uniform(0.28, 0.68), random.uniform(1.1, 1.8))
                       for _ in range(3)]
+        self.dip = 0.0
+        self.dip_v = 0.0
+
+    def bump(self, strength=1.0):
+        """青蛙落叶时触发弹簧下沉回弹。"""
+        self.dip_v -= 18.0 * strength
+
+    def update(self, dt):
+        if abs(self.dip) > 1e-3 or abs(self.dip_v) > 1e-3:
+            acc = -95.0 * self.dip - 6.8 * self.dip_v
+            self.dip_v += acc * dt
+            self.dip = clamp(self.dip + self.dip_v * dt, -4.5, 2.5)
+        else:
+            self.dip = self.dip_v = 0.0
 
     def leaf_pts(self, z, scale=1.0, cup=0.0):
         pts = [V3(self.pos.x, self.pos.y, z)]
@@ -550,12 +567,12 @@ class LilyPad3D:
 
     def height_at(self, pos, t):
         if self.surface_dist(pos) < 0:
-            return PAD_TOP + math.sin(t * 1.2 + self.phase) * 1.6
+            return max(0.2, PAD_TOP + math.sin(t * 1.2 + self.phase) * 1.6 + self.dip)
         return 0.0
 
     def draw(self, painter, cam, t):
-        bob = math.sin(t * 1.2 + self.phase) * 1.6
-        z = PAD_TOP + bob
+        bob = math.sin(t * 1.2 + self.phase) * 1.6 + self.dip
+        z = max(0.3, PAD_TOP + bob)
         base = shade((58, 128, 62), self.tone)
         # 柔光叶影
         soft_shadow(painter, cam, V3(self.pos.x + 4, self.pos.y + 5, 0.25),
@@ -864,19 +881,38 @@ def make_bank_props():
                         rng.uniform(1.4, 3.2),
                         rng.choice(((174, 162, 140), (144, 136, 120), (192, 180, 154)))))
 
-    # 6. 岸边野花点缀
-    for _ in range(48):
+    # 6. 岸边野花点缀（含白雏菊、金毛茛与淡紫野花）
+    for _ in range(60):
         idx = rng.randrange(n_f)
         x, y, _, _, _ = frame[idx]
         if y < -POND_H2 + 70 and abs(x) < POND_W2 - 100:
             continue
-        off = rng.uniform(44.0, 140.0)
+        off = rng.uniform(44.0, 165.0)
         fx, fy = shore_pt(idx, off)
-        flowers.append((fx + rng.uniform(-12, 12), fy + rng.uniform(-12, 12),
+        flowers.append((fx + rng.uniform(-14, 14), fy + rng.uniform(-14, 14),
                         rng.choice(((250, 246, 226), (252, 218, 92), (222, 198, 244)))))
 
+    # 7. 岸边紫鸢尾花丛（紧邻芦苇丛与水湾）
+    irises = []
+    for i in range(3, n_f, 7):
+        x, y, _, _, _ = frame[i]
+        if y < -POND_H2 + 75 and abs(x) < POND_W2 - 90:
+            continue
+        if rng.random() < 0.35:
+            continue
+        off = rng.uniform(24.0, 42.0)
+        ix, iy = shore_pt(i, off)
+        irises.append((ix, iy, rng.uniform(18.0, 27.0), rng.uniform(0, math.tau),
+                       rng.choice(((126, 98, 206), (104, 122, 218), (156, 114, 214)))))
+
+    # 8. 风化苔藓汀步石（北岸与西北岸坡点缀）
+    stones = []
+    for idx in (48, 52, 62, 66):
+        sx, sy = shore_pt(idx, rng.uniform(32.0, 44.0))
+        stones.append((sx, sy, rng.uniform(11.0, 15.0), rng.uniform(0, math.tau)))
+
     return {"rocks": rocks, "grass": grass, "reeds": reeds, "bushes": bushes,
-            "pebbles": pebbles, "flowers": flowers}
+            "pebbles": pebbles, "flowers": flowers, "irises": irises, "stones": stones}
 
 
 def _terrain_height_at(px, py):
@@ -904,6 +940,9 @@ def _draw_mossy_rock(painter, cam, rx, ry, rr, rcol, seed, z_base):
     canvas.add_ellipsoid((rr * 0.42 * ca, rr * 0.42 * sa, rr * 0.14),
                          (rr * 0.62, rr * 0.56, rr * 0.44),
                          col=shade(rcol, 0.92), spec=0.14, mat=0, blend=rr * 0.32)
+    canvas.add_ellipsoid((-rr * 0.55 * sa, rr * 0.50 * ca, rr * 0.06),
+                         (rr * 0.42, rr * 0.36, rr * 0.26),
+                         col=shade(rcol, 0.84), spec=0.12, mat=0, blend=0.0)
 
     base_c = np.array(rcol, np.float32)
     moss_c = np.array((86, 128, 54), np.float32)
@@ -929,7 +968,7 @@ def _draw_mossy_rock(painter, cam, rx, ry, rr, rcol, seed, z_base):
         col[:] = rc
         spec[:] = np.where(mf > 0.4, 0.05, 0.14)
 
-    canvas.finish(painter, layer=Painter.BANK, bias=-0.2, shade_fn=rock_shade,
+    canvas.finish(painter, layer=Painter.BANK, bias=0.2, shade_fn=rock_shade,
                   sss=0.0, rim=0.05, shininess=12.0)
 
 
@@ -985,7 +1024,7 @@ def _draw_sculpted_bush(painter, cam, bx, by, br, bc, seed, z_base):
         col[:] = bcol
         spec[:] = 0.05
 
-    canvas.finish(painter, layer=Painter.BANK, bias=-0.2, shade_fn=bush_shade,
+    canvas.finish(painter, layer=Painter.BANK, bias=0.2, shade_fn=bush_shade,
                   sss=0.08, rim=0.04, shininess=10.0)
 
 
@@ -1014,7 +1053,7 @@ def draw_bank_base(painter, cam, props):
             i1 = (i + 1) % n_seg
             col = mix(ra[i][1], rb[i][1], 0.5)
             faces.append(((base0 + i, base0 + i1, base1 + i1, base1 + i), col))
-    draw_mesh(painter, cam, verts, faces, layer=Painter.BANK, cull=False,
+    draw_mesh(painter, cam, verts, faces, layer=Painter.PAD, cull=False,
               spec=0.03, rim=0.0)
 
     # 草地零星苔斑与阴影窝（贴地放置在近中景草坪上，绝不飘到天边）
@@ -1028,7 +1067,7 @@ def draw_bank_base(painter, cam, props):
         flat_polygon(painter, cam,
                      [V3(tx + math.cos(a2) * r, ty + math.sin(a2) * r * 0.72, BANK_H + 1.5)
                       for a2 in [math.tau * i / 8 for i in range(8)]],
-                     mix(MEADOW, (52, 84, 42), 0.40), layer=Painter.BANK)
+                     mix(MEADOW, (52, 84, 42), 0.40), layer=Painter.PAD)
 
     # 沙滩平滑卵石
     for (px, py, pr, pcol) in props["pebbles"]:
@@ -1039,6 +1078,17 @@ def draw_bank_base(painter, cam, props):
     for (fx, fy, fcol) in props["flowers"]:
         fz = BANK_H + 1.8
         sphere(painter, cam, V3(fx, fy, fz), 1.9, fcol, layer=Painter.BANK, sheen=0.1)
+
+    # 风化苔藓汀步石
+    for (sx, sy, sr, sang) in props.get("stones", ()):
+        sz = _terrain_height_at(sx, sy)
+        soft_shadow(painter, cam, V3(sx + 2.5, sy + 2.0, sz + 0.1),
+                    sr * 1.08, sr * 0.85, 0.50, bias=-0.3, layer=Painter.BANK)
+        pts_s = [V3(sx + math.cos(sang + math.tau * i / 10) * sr * (0.95 + 0.08 * math.sin(i * 2.1)),
+                    sy + math.sin(sang + math.tau * i / 10) * sr * 0.78, sz + 1.4)
+                 for i in range(10)]
+        dome(painter, cam, pts_s, (150, 146, 134), bias=0.1, layer=Painter.BANK,
+             color_top=(126, 148, 92), sheen=0.12, steps=3)
 
     # 雕塑苔藓巨岩
     for (rx, ry, rr, rcol, rseed) in props["rocks"]:
@@ -1101,3 +1151,121 @@ def draw_bank_plants(painter, cam, t, props):
                 pt = V3(tip.x + math.cos(fa) * 4.5, tip.y + math.sin(fa) * 4.5, tip.z + 4.0)
                 limb(painter, cam, p2.lerp(tip, 0.75), pt, 1.35, (214, 202, 166),
                      taper=0.25, layer=Painter.BANK)
+
+    # 岸边紫鸢尾花丛
+    for (ix, iy, ih, iph, icol) in props.get("irises", ()):
+        iz = _terrain_height_at(ix, iy) - 0.4
+        sway = math.sin(t * 0.85 + iph) * 2.2
+        base = V3(ix, iy, iz)
+        top = V3(ix + sway, iy + sway * 0.4, iz + ih)
+        for k in (-1, 1):
+            la = iph + k * 0.85
+            l_tip = V3(ix + math.cos(la) * 8.5 + sway * 0.5,
+                       iy + math.sin(la) * 8.5, iz + ih * 0.72)
+            segment(painter, cam, base, l_tip, (72, 120, 56), 2, layer=Painter.BANK)
+        limb(painter, cam, base, top, 0.9, (68, 114, 52), taper=0.6, layer=Painter.BANK)
+        for k in range(3):
+            pa = iph + math.tau * k / 3.0
+            petal_p = V3(top.x + math.cos(pa) * 3.0, top.y + math.sin(pa) * 3.0, top.z + 0.6)
+            sphere(painter, cam, petal_p, 1.85, icol, bias=0.12, layer=Painter.BANK, sheen=0.35)
+        sphere(painter, cam, V3(top.x, top.y, top.z + 1.6), 1.05, (250, 214, 78),
+               bias=0.18, layer=Painter.BANK, sheen=0.2)
+
+
+class KoiSchool:
+    """水下锦鲤群：在水底(Painter.FX)以优雅 S 形摆尾游弋，从荷叶与水波下方游过。"""
+
+    MORPHS = (
+        ((244, 240, 232), (222, 68, 42), (240, 234, 224)),    # 红白锦鲤
+        ((246, 198, 72),  (234, 152, 40), (252, 226, 128)),   # 山吹黄金
+        ((242, 238, 228), (44, 42, 46),  (218, 66, 42)),      # 昭和三色
+    )
+
+    def __init__(self, n=3):
+        rng = random.Random(71)
+        self.fish = []
+        for i in range(n):
+            self.fish.append({
+                "cx": rng.uniform(-180, 180),
+                "cy": rng.uniform(-80, 80),
+                "ax": rng.uniform(160, 290),
+                "ay": rng.uniform(95, 165),
+                "spd": rng.uniform(0.14, 0.22) * (1 if i % 2 == 0 else -1),
+                "ph": rng.uniform(0, math.tau),
+                "size": rng.uniform(0.95, 1.18),
+                "morph": self.MORPHS[i % len(self.MORPHS)],
+            })
+        self.t = 0.0
+
+    def update(self, dt):
+        self.t += dt
+
+    def draw(self, painter, cam, t):
+        wt = WATER_M
+        for k in self.fish:
+            a = t * k["spd"] + k["ph"]
+            px = k["cx"] + math.cos(a) * k["ax"]
+            py = k["cy"] + math.sin(a * 1.5) * k["ay"]
+            vx = -math.sin(a) * k["ax"] * k["spd"]
+            vy = math.cos(a * 1.5) * 1.5 * k["ay"] * k["spd"]
+            hdg = math.atan2(vy, vx)
+            fx, fy = math.cos(hdg), math.sin(hdg)
+            sx, sy = -fy, fx
+            sc = k["size"]
+            c_base, c_patch, c_fin = k["morph"]
+
+            # 生成 6 节 S 形游动体轴
+            pts = []
+            for j in range(6):
+                back = j * 4.8 * sc
+                wag = math.sin(t * 4.4 + k["ph"] - j * 0.72) * (0.4 + 0.45 * j) * sc
+                pts.append(V3(px - fx * back + sx * wag,
+                              py - fy * back + sy * wag, -2.6))
+
+            radii = (3.0 * sc, 3.8 * sc, 3.2 * sc, 2.2 * sc, 1.3 * sc, 0.6 * sc)
+            cols = (c_base, c_patch, c_base, c_patch, c_base, c_fin)
+            for j in range(5):
+                col_sub = mix(cols[j], wt, 0.44)
+                limb(painter, cam, pts[j], pts[j + 1], radii[j], col_sub,
+                     taper=radii[j + 1] / radii[j], shade_ratio=0.82,
+                     bias=0.05 - j * 0.01, layer=Painter.FX)
+
+            # 胸鳍 & 尾鳍
+            fin_col = mix(c_fin, wt, 0.52)
+            for m in (-1, 1):
+                f_base = pts[1]
+                f_tip = V3(f_base.x - fx * 3.0 * sc + sx * m * 5.8 * sc,
+                           f_base.y - fy * 3.0 * sc + sy * m * 5.8 * sc, -2.8)
+                f_back = V3(f_base.x - fx * 5.2 * sc + sx * m * 2.5 * sc,
+                            f_base.y - fy * 5.2 * sc + sy * m * 2.5 * sc, -2.8)
+                flat_polygon(painter, cam, [f_base, f_tip, f_back], fin_col, layer=Painter.FX)
+            tail = pts[-1]
+            t_wag = math.sin(t * 4.4 + k["ph"] - 3.9) * 3.4 * sc
+            t1 = V3(tail.x - fx * 5.8 * sc + sx * (t_wag + 3.0 * sc),
+                    tail.y - fy * 5.8 * sc + sy * (t_wag + 3.0 * sc), -2.6)
+            t2 = V3(tail.x - fx * 5.8 * sc + sx * (t_wag - 3.0 * sc),
+                    tail.y - fy * 5.8 * sc + sy * (t_wag - 3.0 * sc), -2.6)
+            flat_polygon(painter, cam, [tail, t1, t2], fin_col, layer=Painter.FX)
+
+
+class AmbientMotes:
+    """阳光下在荷叶与芦苇间缓缓飘浮的金色花粉微尘。"""
+
+    def __init__(self, n=18):
+        rng = random.Random(91)
+        self.motes = [
+            (rng.uniform(-480, 480), rng.uniform(-240, 240), rng.uniform(14.0, 58.0),
+             rng.uniform(0.4, 0.9), rng.uniform(0, math.tau))
+            for _ in range(n)
+        ]
+
+    def draw(self, painter, cam, t):
+        for mx, my, mz, mr, mph in self.motes:
+            px = mx + math.sin(t * 0.35 + mph) * 22.0
+            py = my + math.cos(t * 0.28 + mph * 1.3) * 18.0
+            pz = mz + math.sin(t * 0.65 + mph * 0.7) * 5.5
+            glow = 0.5 + 0.5 * math.sin(t * 1.8 + mph * 2.1)
+            col = mix((198, 194, 146), (255, 244, 198), glow)
+            sphere(painter, cam, V3(px, py, pz), mr * (0.8 + 0.3 * glow),
+                   col, bias=0.1, layer=Painter.MAIN, sheen=0.0)
+

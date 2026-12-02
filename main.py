@@ -120,10 +120,12 @@ class Frog:
         self.walk_phase = 0.0
         self.hops = 0
         self.eaten = 0
-        self.tongue = None                    # {"t", "phase", "target", "tip"}
+        self.tongue = None                    # {"t", "phase", "target", "tip", "end"}
         self.cooldown = 0.0
         self._trail = 0.0
         self._moving = False
+        self._jump_len = self.JUMP_LEN
+        self._jump_h = self.JUMP_H
         rng = random.Random(9)
         self.skin_spots = [((rng.uniform(-30, 22), rng.uniform(-20, 20)), rng.uniform(4.0, 8.0))
                            for _ in range(4)]  # 迷彩色皮肤斑点(预生成防抖动)
@@ -134,7 +136,7 @@ class Frog:
         mx, my = rot2(36, 0, self.heading)
         return V3(self.pos.x + mx, self.pos.y + my, self.z + 5.5)
 
-    def update(self, dt, move, jump, tongue_cmd, tongue_target, ripples, sounds):
+    def update(self, dt, move, jump, tongue_cmd, tongue_target, ripples, sounds, jump_power=1.0):
         landed = False
         self.cooldown = max(0.0, self.cooldown - dt)
         self.blink_cd -= dt                        # 偶尔眨一下眼
@@ -154,21 +156,34 @@ class Frog:
                     self._trail = 0.0
                     ripples.add(self.pos + VEC(0, 12), 0.3)
             if jump:
+                pw = clamp(jump_power, 0.0, 1.0)
+                self._jump_len = self.JUMP_LEN * (0.55 + 0.45 * pw)
+                self._jump_h = self.JUMP_H * (0.65 + 0.35 * pw)
                 self.state = "air"
                 self.t = 0.0
                 self.jump_dir = VEC(math.cos(self.heading), math.sin(self.heading))
                 self.hops += 1
                 sounds.croak_()
                 ripples.add(self.pos, 0.6)
-            elif tongue_cmd and self.cooldown <= 0 and not self.tongue and tongue_target:
-                self.tongue = {"t": 0.0, "phase": "out", "target": tongue_target, "tip": None}
-                self.cooldown = 1.1
+            elif tongue_cmd and self.cooldown <= 0 and not self.tongue:
+                if tongue_target:
+                    self.tongue = {"t": 0.0, "phase": "out", "target": tongue_target,
+                                   "tip": None, "end": None}
+                    self.cooldown = 0.95
+                else:
+                    fx, fy = rot2(155.0, 0, self.heading)
+                    end_pt = V3(clamp(self.pos.x + fx, -MARGIN_X, MARGIN_X),
+                                clamp(self.pos.y + fy, -MARGIN_Y, MARGIN_Y),
+                                self.z + 10.0)
+                    self.tongue = {"t": 0.0, "phase": "out", "target": None,
+                                   "tip": None, "end": end_pt}
+                    self.cooldown = 0.55
                 sounds.tongue_()
         else:
             self.t += dt
-            self.pos += self.jump_dir * (self.JUMP_LEN / self.JUMP_TIME) * dt
+            self.pos += self.jump_dir * (self._jump_len / self.JUMP_TIME) * dt
             x = self.t / self.JUMP_TIME
-            self.z = self.JUMP_H * 4 * x * (1 - x)
+            self.z = self._jump_h * 4 * x * (1 - x)
             if self.t >= self.JUMP_TIME:
                 self.state = "ground"
                 self.z = 0.0
@@ -183,14 +198,15 @@ class Frog:
             tw = self.tongue
             tw["t"] += dt
             mouth = self.mouth_pos()
+            goal = tw["target"].tip_pos() if tw["target"] is not None else tw["end"]
             if tw["phase"] == "out":
                 k = min(1.0, tw["t"] / self.TONGUE_OUT)
-                tw["tip"] = mouth.lerp(tw["target"].tip_pos(), k)
+                tw["tip"] = mouth.lerp(goal, k)
                 if tw["t"] >= self.TONGUE_OUT:
                     tw["phase"] = "hold"
                     tw["t"] = 0.0
             elif tw["phase"] == "hold":
-                tw["tip"] = tw["target"].tip_pos()
+                tw["tip"] = goal
                 if tw["t"] >= self.TONGUE_HOLD:
                     tw["phase"] = "back"
                     tw["t"] = 0.0
@@ -596,6 +612,8 @@ class Game:
         self.crumbs = [scenery.FoodCrumb(p, side=i) for p in self.pads for i in (0, 1)]
         self.ripples = scenery.Ripples()
         self.duckweed = scenery.make_duckweed()
+        self.koi = scenery.KoiSchool(3)
+        self.motes = scenery.AmbientMotes(18)
         self.sounds = SoundKit(enabled=not headless)
         self.frog = Frog((0, -120))
         self.flies = self._initial_flies()
@@ -608,6 +626,18 @@ class Game:
         self.aim_target = None
         self.shake = 0.0
         self.fullscreen = False
+        self.score = 0
+        self.combo = 0
+        self.combo_timer = 0.0
+        self.best_combo = 0
+        self.hitstop = 0.0
+        self.jump_charge = 0.0
+        self._charging = False
+        self.cam_mode = "free"       # "free" / "frog" / "brain"
+        self.paused = False
+        self.show_hints = True
+        self._ui_buttons = []
+        self._mouse_pos = (0, 0)
 
     def _initial_flies(self):
         flies = []
@@ -638,10 +668,21 @@ class Game:
             self.flies.append(ScriptedFly(pos, seed=random.randrange(10 ** 6)))
 
     # ---------- 更新 ----------
-    def simulate(self, dt, move, jump, tongue_cmd):
+    def simulate(self, dt, move, jump, tongue_cmd, jump_power=1.0):
+        if self.paused:
+            return
+        if self.hitstop > 0.0 and not self.headless:
+            self.hitstop = max(0.0, self.hitstop - dt)
+            self.shake = max(0.0, self.shake - dt)
+            return
         self.t += dt
+        if self.combo_timer > 0.0:
+            self.combo_timer = max(0.0, self.combo_timer - dt)
+            if self.combo_timer <= 0.0:
+                self.combo = 0
         if self.autopilot:
             move, jump, tongue_cmd = self._autopilot()
+            jump_power = 1.0
         # 瞄准：朝向锥内最近的目标（瞄准圈 + 吐舌共用）
         self.aim_target = None
         best = 1e9
@@ -655,15 +696,26 @@ class Game:
         for c in self.crumbs:                       # 抢食统计: 认领数 / 正在进食数
             c.claims = sum(1 for f in self.flies if f.food is c)
             c.feeders = sum(1 for f in self.flies if f.food is c and f.eating_now)
-            # 在座登记按上帧的进食状态重建; 帧内由开吃闸门实时增删(同帧仲裁)
             c.seated = {id(f) for f in self.flies if f.food is c and f.eating_now}
-            # 在途认领者名单(带距离): "最近者得座"——比我近的才占我的座
             c.waiters = sorted((f.pos.distance_to(c.pos()), id(f), f.eating_now)
                                for f in self.flies if f.food is c and not f.eating_now)
         landed = self.frog.update(dt, move, jump, tongue_cmd, self.aim_target,
-                                  self.ripples, self.sounds)
+                                  self.ripples, self.sounds, jump_power=jump_power)
         if landed:
-            self.shake = 0.32
+            self.shake = 0.28
+            on_pad = False
+            for pad in self.pads:
+                if pad.surface_dist(self.frog.pos) < 12.0:
+                    pad.bump(1.0)
+                    on_pad = True
+            for _ in range(8):
+                a = random.uniform(0, math.tau)
+                self.particles.append({
+                    "pos": V3(self.frog.pos.x, self.frog.pos.y, 2.5),
+                    "vel": V3(math.cos(a) * random.uniform(25, 75),
+                              math.sin(a) * random.uniform(25, 75), random.uniform(45, 110)),
+                    "life": random.uniform(0.35, 0.65),
+                    "color": (160, 214, 150) if on_pad else (196, 230, 224)})
             self.try_eat(self.frog.pos, EAT_RADIUS, "压杀!")
         tip = self.frog.tongue["tip"] if self.frog.tongue else None
         if tip and self.frog.tongue["phase"] in ("out", "hold"):
@@ -682,6 +734,9 @@ class Game:
                 c.timer -= dt
                 if c.timer <= 0:
                     c.respawn()
+        for pad in self.pads:
+            pad.update(dt)
+        self.koi.update(dt)
         self.ambient_timer -= dt
         if self.ambient_timer <= 0:
             self.ambient_timer = random.uniform(0.7, 2.2)
@@ -701,6 +756,15 @@ class Game:
                    default=0.0)
         self.sounds.set_buzz(max(0.0, min(1.0, buzz)) * 0.55)
         self.shake = max(0.0, self.shake - dt)
+        # 追踪视角平滑跟随
+        if self.cam_mode == "frog":
+            k_cam = 1.0 - math.exp(-6.0 * dt)
+            self.cam_target.x += (self.frog.pos.x - self.cam_target.x) * k_cam
+            self.cam_target.y += (self.frog.pos.y - self.cam_target.y) * k_cam
+        elif self.cam_mode == "brain" and bf is not None:
+            k_cam = 1.0 - math.exp(-6.0 * dt)
+            self.cam_target.x += (bf.pos.x - self.cam_target.x) * k_cam
+            self.cam_target.y += (bf.pos.y - self.cam_target.y) * k_cam
 
     def _update_contests(self, dt):
         """领域对峙配对: 落定且没在进食的神经元个体 ↔ 同片荷叶上正在进食的脚本个体。
@@ -757,18 +821,36 @@ class Game:
 
     def _consume(self, f, label):
         f.alive = False
+        is_brain = isinstance(f, BrainFly)
         self.frog.eaten += 1
+        self.combo = self.combo + 1 if self.combo_timer > 0.0 else 1
+        self.combo_timer = 4.5
+        self.best_combo = max(self.best_combo, self.combo)
+        pts = (300 if is_brain else 100) * self.combo
+        self.score += pts
+        if not self.headless:
+            self.hitstop = 0.032
+        self.shake = max(self.shake, 0.18)
         self.sounds.crunch_()
         self.ripples.add(f.pos, 0.7)
-        self.popups.append({"pos": V3(f.pos.x, f.pos.y, f.z + 8), "text": f"+1 {label}", "life": 1.1})
-        for _ in range(12):
+        tag = "智捕神经元!" if is_brain else label
+        cx_txt = f" ×{self.combo}" if self.combo >= 2 else ""
+        self.popups.append({
+            "pos": V3(f.pos.x, f.pos.y, f.z + 10),
+            "text": f"+{pts} {tag}{cx_txt}",
+            "color": GOLD if is_brain else (255, 238, 178),
+            "life": 1.25})
+        n_part = 18 if is_brain else 12
+        for _ in range(n_part):
             a = random.uniform(0, math.tau)
+            col = random.choice(((255, 212, 74), (255, 160, 56), (255, 244, 190))) if is_brain \
+                else random.choice(((48, 40, 36), (112, 72, 46), (206, 48, 42)))
             self.particles.append({
                 "pos": V3(f.pos.x, f.pos.y, f.z + 4),
-                "vel": V3(math.cos(a) * random.uniform(20, 90),
-                          math.sin(a) * random.uniform(20, 90), random.uniform(40, 140)),
-                "life": random.uniform(0.4, 0.8),
-                "color": random.choice(((48, 40, 36), (96, 60, 40), (192, 36, 36)))})
+                "vel": V3(math.cos(a) * random.uniform(20, 95),
+                          math.sin(a) * random.uniform(20, 95), random.uniform(45, 145)),
+                "life": random.uniform(0.45, 0.85),
+                "color": col})
         self.flies = [g for g in self.flies if g.alive]
 
     def _autopilot(self):
@@ -789,6 +871,30 @@ class Game:
                     jump = True
         return move, jump, tongue
 
+    def _reset_camera(self):
+        self.cam_mode = "free"
+        self.cam_target.update(V3(80, 100, 0))
+        self.cam_yaw = math.radians(225)
+        self.cam_elev = math.radians(25)
+        self.dist = 1526.0
+
+    def _run_ui_action(self, act):
+        if act == "brain":
+            self.show_brain = not self.show_brain
+        elif act == "cam":
+            order = ("free", "frog", "brain")
+            self.cam_mode = order[(order.index(self.cam_mode) + 1) % len(order)]
+        elif act == "auto":
+            self.autopilot = not self.autopilot
+        elif act == "mute":
+            self.sounds.toggle_mute()
+        elif act == "pause":
+            self.paused = not self.paused
+        elif act == "reset":
+            self._reset_camera()
+        elif act == "resume":
+            self.paused = False
+
     # ---------- 输入 ----------
     def handle_event(self, e):
         """处理单个事件, 返回 (tongue_cmd, quit_req)。"""
@@ -796,56 +902,147 @@ class Game:
         quit_req = False
         if e.type == pygame.QUIT:
             quit_req = True
-        elif e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
-            quit_req = True
-        elif e.type == pygame.KEYDOWN and e.key == pygame.K_b:
-            self.show_brain = not self.show_brain
-        elif e.type == pygame.KEYDOWN and e.key == pygame.K_m:
-            self.sounds.toggle_mute()
-        elif e.type == pygame.KEYDOWN and e.key == pygame.K_F11:
-            self.fullscreen = not self.fullscreen
-            self._apply_display()
-        elif e.type == pygame.KEYDOWN and e.key == pygame.K_f:
-            tongue_cmd = True
+        elif e.type == pygame.KEYDOWN:
+            if e.key == pygame.K_ESCAPE:
+                if self.paused:
+                    self.paused = False
+                else:
+                    quit_req = True
+            elif e.key == pygame.K_b:
+                self.show_brain = not self.show_brain
+            elif e.key == pygame.K_c:
+                self._run_ui_action("cam")
+            elif e.key == pygame.K_a:
+                self.autopilot = not self.autopilot
+            elif e.key == pygame.K_r:
+                self._reset_camera()
+            elif e.key == pygame.K_p:
+                self.paused = not self.paused
+            elif e.key == pygame.K_h:
+                self.show_hints = not self.show_hints
+            elif e.key == pygame.K_m:
+                self.sounds.toggle_mute()
+            elif e.key == pygame.K_F11:
+                self.fullscreen = not self.fullscreen
+                self._apply_display()
+            elif e.key == pygame.K_f and not self.paused:
+                tongue_cmd = True
+            elif e.key == pygame.K_SPACE and not self.paused and not self.autopilot:
+                if self.frog.state == "ground":
+                    self._charging = True
+        elif e.type == pygame.KEYUP:
+            if e.key == pygame.K_SPACE and self._charging:
+                self._charging = False
+                self._pending_jump = clamp(self.jump_charge, 0.0, 1.0)
+                self.jump_charge = 0.0
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            self._mouse_pos = e.pos
+            for rect, act in self._ui_buttons:
+                if rect.collidepoint(e.pos):
+                    self._run_ui_action(act)
+                    return tongue_cmd, quit_req
             self._panning = True
             self._down = [e.pos[0], e.pos[1], 0]
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 3:
             self._rotating = True
         elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-            # 原地单击(几乎没有拖动)=吐舌; 拖动过=只是平移视角
-            if self._down and self._down[2] < 6:
+            self._mouse_pos = e.pos
+            if self._panning and self._down and self._down[2] < 6 and not self.paused:
                 tongue_cmd = True
             self._panning = False
             self._down = None
         elif e.type == pygame.MOUSEBUTTONUP and e.button == 3:
             self._rotating = False
         elif e.type == pygame.MOUSEMOTION:
+            self._mouse_pos = e.pos
             if self._rotating:
-                # 右键拖动: 水平转方位, 垂直调俯仰
                 self.cam_yaw += e.rel[0] * 0.005
                 self.cam_elev = clamp(self.cam_elev + e.rel[1] * 0.004,
                                       math.radians(18), math.radians(62))
             elif self._panning and self._down:
-                # 左键拖动: 抓取式——图跟着手走(往哪拖画面就往哪滑)
+                if self.cam_mode != "free":
+                    self.cam_mode = "free"
                 rel = (e.pos[0] - self._down[0], e.pos[1] - self._down[1])
                 self._down[0], self._down[1] = e.pos[0], e.pos[1]
                 self._down[2] += abs(rel[0]) + abs(rel[1])
-                s = self.dist / 900.0                  # 平移速度随缩放自适应
-                fx, fy = -math.cos(self.cam_yaw), -math.sin(self.cam_yaw)   # 镜头前方(屏幕上方)
-                rx, ry = -math.sin(self.cam_yaw), math.cos(self.cam_yaw)   # 镜头右侧
+                s = self.dist / 900.0
+                fx, fy = -math.cos(self.cam_yaw), -math.sin(self.cam_yaw)
+                rx, ry = -math.sin(self.cam_yaw), math.cos(self.cam_yaw)
                 self.cam_target.x += (fx * rel[1] - rx * rel[0]) * s
                 self.cam_target.y += (fy * rel[1] - ry * rel[0]) * s
                 self.cam_target.x = clamp(self.cam_target.x, -scenery.POND_W2, scenery.POND_W2)
                 self.cam_target.y = clamp(self.cam_target.y, -scenery.POND_H2, scenery.POND_H2)
         elif e.type == pygame.MOUSEWHEEL:
-            self.dist = clamp(self.dist * (0.9 ** e.y), 420, 3200)   # 滚轮缩放(草地已铺满, 可贴近看果蝇动作)
+            self.dist = clamp(self.dist * (0.9 ** e.y), 420, 3200)
         return tongue_cmd, quit_req
 
     # ---------- 绘制 ----------
+    def _glass_rect(self, surf, rect, fill=(10, 30, 26, 184),
+                    border=(148, 212, 184, 96), radius=12):
+        panel = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+        pygame.draw.rect(panel, fill, (0, 0, rect.w, rect.h), border_radius=radius)
+        pygame.draw.rect(panel, border, (0, 0, rect.w, rect.h), 1, border_radius=radius)
+        # 顶部淡淡柔光高光边
+        pygame.draw.line(panel, (220, 248, 236, 46), (radius, 1), (rect.w - radius, 1), 1)
+        surf.blit(panel, rect.topleft)
+
+    def _draw_jump_arc(self, surf, cam):
+        """蓄力跳跃时绘制 3D 抛物线虚线弧与落点水花预判圈。"""
+        pw = clamp(self.jump_charge, 0.0, 1.0)
+        jlen = Frog.JUMP_LEN * (0.55 + 0.45 * pw)
+        jh = Frog.JUMP_H * (0.65 + 0.35 * pw)
+        dx, dy = math.cos(self.frog.heading), math.sin(self.frog.heading)
+        lx = clamp(self.frog.pos.x + dx * jlen, -MARGIN_X, MARGIN_X)
+        ly = clamp(self.frog.pos.y + dy * jlen, -MARGIN_Y, MARGIN_Y)
+        gz = ground_z(V2(lx, ly), self.pads, self.t)
+
+        # 抛物线小圆点
+        for i in range(1, 10):
+            f = i / 10.0
+            px = clamp(self.frog.pos.x + dx * jlen * f, -MARGIN_X, MARGIN_X)
+            py = clamp(self.frog.pos.y + dy * jlen * f, -MARGIN_Y, MARGIN_Y)
+            pz = jh * 4.0 * f * (1.0 - f) + 3.0
+            sp = cam.project(V3(px, py, pz))
+            if sp:
+                rr = max(2, int(cam.screen_radius(2.6, sp[2])))
+                pygame.draw.circle(surf, (236, 250, 224), (int(sp[0]), int(sp[1])), rr)
+
+        # 落点预判圈
+        ring = []
+        for i in range(25):
+            a = math.tau * i / 24
+            sp = cam.project(V3(lx + math.cos(a) * EAT_RADIUS * 0.55,
+                                ly + math.sin(a) * EAT_RADIUS * 0.55, gz + 0.8))
+            if sp:
+                ring.append((int(sp[0]), int(sp[1])))
+        if len(ring) >= 3:
+            pygame.draw.lines(surf, (255, 224, 110), True, ring, 2)
+        sp_c = cam.project(V3(lx, ly, gz + 0.8))
+        if sp_c:
+            pygame.draw.circle(surf, (255, 232, 138), (int(sp_c[0]), int(sp_c[1])), 4)
+
+    def _draw_aim_reticle(self, surf, cam):
+        """精致分段瞄准环：舌头就绪呈亮金珊瑚色，冷却中呈柔白半透明。"""
+        sp = cam.project(V3(self.aim_target.pos.x, self.aim_target.pos.y, self.aim_target.z + 2))
+        if not sp:
+            return
+        cx, cy = int(sp[0]), int(sp[1])
+        r = int(clamp(cam.focal * 13 / sp[2], 16, 78) * (1.0 + 0.06 * math.sin(self.t * 8.0)))
+        ready = self.frog.cooldown <= 0.0
+        col = (255, 212, 92, 230) if ready else (220, 236, 228, 130)
+        ov = pygame.Surface((r * 2 + 12, r * 2 + 12), pygame.SRCALPHA)
+        oc = r + 6
+        rot = self.t * 1.8
+        for k in range(4):
+            a0 = rot + k * math.pi * 0.5 + 0.20
+            a1 = rot + (k + 1) * math.pi * 0.5 - 0.20
+            pts = [(oc + math.cos(a0 + (a1 - a0) * j / 6) * r,
+                    oc + math.sin(a0 + (a1 - a0) * j / 6) * r) for j in range(7)]
+            pygame.draw.lines(ov, col, False, pts, 3 if ready else 2)
+        surf.blit(ov, (cx - oc, cy - oc))
+
     def draw(self):
         surf = self.screen
-        # 机位 = 注视点 + 方位角/仰角/距离 构成的球坐标偏移
         ce, se = math.cos(self.cam_elev), math.sin(self.cam_elev)
         ca, sa = math.cos(self.cam_yaw), math.sin(self.cam_yaw)
         eye = self.cam_target + V3(self.dist * ce * ca, self.dist * ce * sa, self.dist * se)
@@ -865,6 +1062,7 @@ class Game:
         scenery.draw_pond(painter, cam, self.t, moving=self._cam_moved)
         self._paint_bank_base(painter, cam)
         scenery.draw_bank_plants(painter, cam, self.t, self.bank_props)
+        self.koi.draw(painter, cam, self.t)
         self.ripples.draw(painter, cam)
         scenery.draw_duckweed(painter, cam, self.t, self.duckweed)
         for pad in self.pads:
@@ -879,32 +1077,32 @@ class Game:
             bf.draw(painter, cam, self.t, self.pads)
         self.frog.draw(painter, cam, self.t, self.pads)
         self.frog.draw_tongue(painter, cam, self.t)
+        self.motes.draw(painter, cam, self.t)
         for p in self.particles:
             sphere(painter, cam, p["pos"], 1.6 * p["life"] + 0.6, p["color"])
         painter.flush(surf)
-        # 瞄准圈（白色圆环，套在锥内最近目标上）
+
+        if self.jump_charge > 0.04 and self.frog.state == "ground":
+            self._draw_jump_arc(surf, cam)
         if self.aim_target:
-            sp = cam.project(V3(self.aim_target.pos.x, self.aim_target.pos.y, self.aim_target.z + 2))
-            if sp:
-                r = clamp(cam.focal * 12 / sp[2], 14, 80)
-                pygame.draw.circle(surf, (246, 243, 228), (int(sp[0]), int(sp[1])), int(r), 3)
+            self._draw_aim_reticle(surf, cam)
         if bf:
             self._draw_brackets(surf, bf)
         for p in self.popups:
             sp = cam.project(p["pos"])
             if sp:
-                label = self.font.render(p["text"], True, (255, 236, 180))
-                label.set_alpha(max(0, min(255, int(p["life"] * 260))))
-                surf.blit(label, label.get_rect(midbottom=(int(sp[0]), int(sp[1]))))
+                alpha = max(0, min(255, int(p["life"] * 240)))
+                sh = self.font.render(p["text"], True, (10, 24, 18))
+                sh.set_alpha(alpha)
+                label = self.font.render(p["text"], True, p.get("color", (255, 236, 180)))
+                label.set_alpha(alpha)
+                r_txt = label.get_rect(midbottom=(int(sp[0]), int(sp[1])))
+                surf.blit(sh, (r_txt.x + 1, r_txt.y + 1))
+                surf.blit(label, r_txt)
         self._draw_hud()
 
     def _paint_bank_base(self, painter, cam):
-        """岸上静态布景（堤壁/草地/卵石/岩石/灌木）。
-
-        只跟机位有关, 因此缓存成一张贴图; 机位一停就再用 2× 超采样重画一遍,
-        缩回原尺寸后整片岸景的轮廓都是抗锯齿的——转动时先用 1× 保证跟手,
-        停下后再"补一遍清晰度"(渐进式抗锯齿)。
-        """
+        """岸上静态布景（地形/卵石/汀步石/苔岩/灌木）双倍抗锯齿缓存。"""
         key = (round(self.cam_yaw, 4), round(self.cam_elev, 4), round(self.dist, 2),
                round(self.cam_target.x, 1), round(self.cam_target.y, 1),
                self.shake > 0)
@@ -920,7 +1118,6 @@ class Game:
         painter.add(1e6, lambda s, img=img: s.blit(img, (0, 0)), Painter.BANK)
 
     def _render_bank(self, cam, ss):
-        """按 ss 倍分辨率渲染静态岸景, 再缩回窗口尺寸(ss>1 时即为抗锯齿)。"""
         cache = pygame.Surface((W * ss, H * ss), pygame.SRCALPHA)
         sub = Painter()
         scam = SubCamera(cam, 0, 0, ss)
@@ -932,68 +1129,178 @@ class Game:
         return cache
 
     def _draw_brackets(self, surf, bf):
-        """金色方框 + 状态标注：标出唯一的神经元个体。"""
+        """金色方框 + 毛玻璃胶囊状态标注：标出唯一的神经元个体。"""
         sp = self.cam.project(V3(bf.pos.x, bf.pos.y,
                                  bf.z + 5.5 * models.FLY_SCALE))
         if sp is None:
             return
         sx, sy, depth = sp
         r = clamp(self.cam.focal * 21 * models.FLY_SCALE / depth, 24, 200) \
-            * (1 + 0.05 * math.sin(self.t * 5))
-        corner = r * 0.45
+            * (1 + 0.04 * math.sin(self.t * 5))
+        corner = r * 0.42
         for cx, cyy, dx, dy in ((sx - r, sy - r, 1, 1), (sx + r, sy - r, -1, 1),
                                 (sx - r, sy + r, 1, -1), (sx + r, sy + r, -1, -1)):
-            pygame.draw.line(surf, GOLD, (cx, cyy), (cx + dx * corner, cyy), 3)
-            pygame.draw.line(surf, GOLD, (cx, cyy), (cx, cyy + dy * corner), 3)
+            pygame.draw.line(surf, GOLD, (cx, cyy), (cx + dx * corner, cyy), 2)
+            pygame.draw.line(surf, GOLD, (cx, cyy), (cx, cyy + dy * corner), 2)
         st = "梳洗" if bf.groom_t > 0 else bf.state_name()
-        label = self.font_small.render(f"神经元个体 · {st}", True, GOLD)
-        surf.blit(label, label.get_rect(midbottom=(int(sx), int(sy - r - 4))))
+        label = self.font_small.render(f"神经元 · {st}", True, GOLD)
+        tr = label.get_rect(midbottom=(int(sx), int(sy - r - 6)))
+        pill = tr.inflate(14, 6)
+        self._glass_rect(surf, pill, fill=(10, 26, 22, 185), border=(255, 200, 60, 140), radius=8)
+        surf.blit(label, tr)
 
     def _draw_hud(self):
         surf = self.screen
-        pygame.draw.rect(surf, (6, 24, 20), (0, 0, W, 66), border_bottom_left_radius=14,
-                         border_bottom_right_radius=14)
-        title = self.font_big.render(f"吃掉 {self.frog.eaten} 只果蝇", True, (240, 248, 238))
-        surf.blit(title, (18, 8))
+        self._ui_buttons = []
+
+        # ---- 1. 左上角毛玻璃战绩与状态卡 ----
+        card = pygame.Rect(16, 14, 344, 76)
+        self._glass_rect(surf, card, fill=(8, 28, 24, 184), border=(136, 202, 174, 108), radius=14)
+        sc_txt = self.font_big.render(f"得分 {self.score:,}", True, (242, 250, 242))
+        surf.blit(sc_txt, (card.x + 14, card.y + 8))
+
+        if self.combo >= 2:
+            pulse = 0.5 + 0.5 * math.sin(self.t * 10.0)
+            c_col = (255, int(196 + 40 * pulse), 72)
+            c_lab = self.font_small.render(f"×{self.combo} 连击", True, (24, 24, 16))
+            cr = c_lab.get_rect(topright=(card.right - 14, card.y + 12))
+            pill = cr.inflate(14, 6)
+            pygame.draw.rect(surf, c_col, pill, border_radius=9)
+            surf.blit(c_lab, cr)
+        else:
+            eat_txt = self.font_small.render(f"捕食 {self.frog.eaten} · 跳跃 {self.frog.hops}",
+                                             True, (180, 218, 198))
+            surf.blit(eat_txt, eat_txt.get_rect(topright=(card.right - 14, card.y + 15)))
+
+        # 舌头充能进度条 + 存活果蝇数
         cd = self.frog.cooldown
-        cd_txt = "舌头就绪" if cd <= 0 else f"舌头 {cd:.1f}s"
-        info = self.font.render(
-            f"存活 {len(self.flies)}/{TARGET_FLIES}（8 脚本 + 1 神经元） · 跳跃 {self.frog.hops} · "
-            f"{cd_txt} · 神经面板{'开' if self.show_brain else '关'}(B)", True, (168, 210, 190))
-        surf.blit(info, (20, 42))
-        hint = self.font.render("方向键/WASD 游动 · 空格 跳跃 · 单击/F 吐舌 · 左键拖平移 · 右键拖旋转 · 滚轮缩放 · B 面板",
-                                True, (205, 226, 210))
-        surf.blit(hint, hint.get_rect(midbottom=(W / 2, H - 14)))
+        ready_f = 1.0 if cd <= 0 else clamp(1.0 - cd / 0.95, 0.0, 1.0)
+        bar_bg = pygame.Rect(card.x + 14, card.y + 50, 142, 10)
+        pygame.draw.rect(surf, (24, 48, 40), bar_bg, border_radius=5)
+        bar_col = (108, 232, 168) if cd <= 0 else (238, 194, 92)
+        pygame.draw.rect(surf, bar_col, (bar_bg.x, bar_bg.y, max(6, int(bar_bg.w * ready_f)), 10),
+                         border_radius=5)
+        cd_label = self.font_small.render("舌头就绪" if cd <= 0 else f"{cd:.1f}s", True,
+                                          (206, 238, 220))
+        surf.blit(cd_label, (bar_bg.right + 8, bar_bg.y - 4))
+        alive_txt = self.font_small.render(f"果蝇 {len(self.flies)}/{TARGET_FLIES}", True,
+                                           (168, 206, 186))
+        surf.blit(alive_txt, alive_txt.get_rect(topright=(card.right - 14, bar_bg.y - 4)))
+
+        # ---- 2. 右上角可点击快捷胶囊按钮栏 ----
+        cam_names = {"free": "自由视角", "frog": "跟随青蛙", "brain": "锁定神经"}
+        btns = [
+            ("brain", f"神经 [B]", self.show_brain, GOLD),
+            ("cam", f"{cam_names[self.cam_mode]} [C]", self.cam_mode != "free", (128, 224, 212)),
+            ("auto", f"演示 [A]", self.autopilot, (124, 226, 152)),
+            ("mute", f"{'静音' if self.sounds.muted else '音效'} [M]", not self.sounds.muted, (176, 214, 196)),
+            ("pause", f"{'继续' if self.paused else '暂停'} [P]", self.paused, (255, 190, 110)),
+            ("reset", "重置 [R]", False, (186, 214, 202)),
+        ]
+        bx = W - 16
+        for act, text, active, accent in reversed(btns):
+            lab = self.font_small.render(text, True, (244, 250, 245) if active else (196, 222, 208))
+            bw = lab.get_width() + 20
+            rect = pygame.Rect(bx - bw, 16, bw, 32)
+            hovered = rect.collidepoint(self._mouse_pos)
+            fill = (*accent[:3], 64) if active else ((32, 68, 56, 195) if hovered else (10, 30, 26, 178))
+            border = (*accent[:3], 210) if active else ((170, 224, 198, 150) if hovered else (120, 180, 156, 95))
+            self._glass_rect(surf, rect, fill=fill, border=border, radius=10)
+            surf.blit(lab, lab.get_rect(center=rect.center))
+            self._ui_buttons.append((rect, act))
+            bx -= bw + 8
+
+        # ---- 3. 右侧毛玻璃脉冲神经网络实时观察面板 ----
         if self.show_brain:
             bf = self.brain_fly()
             if bf:
-                panel = pygame.Rect(1000, 76, 264, 238)
-                pygame.draw.rect(surf, (20, 34, 26), panel, border_radius=10)
-                pygame.draw.rect(surf, GOLD, panel, 2, border_radius=10)
+                panel = pygame.Rect(W - 294, 58, 278, 312)
+                self._glass_rect(surf, panel, fill=(10, 28, 24, 196),
+                                 border=(255, 200, 60, 165), radius=14)
                 st = "梳洗" if bf.groom_t > 0 else bf.state_name()
-                title = self.font_small.render(f"神经元个体 · {st}", True, GOLD)
-                surf.blit(title, (panel.x + 12, panel.y + 8))
+                title = self.font_small.render(f"神经元果蝇 · {st}", True, GOLD)
+                surf.blit(title, (panel.x + 14, panel.y + 10))
+                gf_cnt = self.font_small.render(f"GF 逃逸 {bf.brain.gf_count} 次", True, (186, 214, 196))
+                surf.blit(gf_cnt, gf_cnt.get_rect(topright=(panel.right - 14, panel.y + 10)))
+
                 for i, (name, act, fired) in enumerate(bf.neurons()):
-                    yy = panel.y + 34 + i * 22
-                    lab = self.font_small.render(name, True, (200, 224, 205))
-                    surf.blit(lab, (panel.x + 12, yy))
-                    pygame.draw.rect(surf, (40, 58, 48), (panel.x + 70, yy, 150, 12), border_radius=3)
-                    color = (255, 90, 70) if fired else (120, 220, 160)
-                    pygame.draw.rect(surf, color, (panel.x + 70, yy, max(2, int(150 * act)), 12),
-                                     border_radius=3)
+                    yy = panel.y + 38 + i * 24
+                    lab = self.font_small.render(name, True, (214, 236, 222))
+                    surf.blit(lab, (panel.x + 14, yy))
+                    bx0, bw0 = panel.x + 74, 178
+                    pygame.draw.rect(surf, (28, 48, 40), (bx0, yy + 2, bw0, 12), border_radius=5)
+                    color = (255, 96, 74) if fired else (112, 224, 162)
+                    if act > 0.01:
+                        pygame.draw.rect(surf, color, (bx0, yy + 2, max(4, int(bw0 * act)), 12),
+                                         border_radius=5)
+                    # -52mV 发放阈值刻度线
+                    pygame.draw.line(surf, (255, 230, 140), (bx0 + bw0 - 2, yy), (bx0 + bw0 - 2, yy + 16), 1)
+
+                # 习惯化与饥饿度实时指示条
+                extra_y = panel.y + 140
+                pygame.draw.line(surf, (76, 114, 96), (panel.x + 14, extra_y - 6),
+                                 (panel.right - 14, extra_y - 6), 1)
+                for idx, (lbl, val, bar_c) in enumerate((
+                    ("习惯化", bf.brain.hab, (124, 196, 240)),
+                    ("饥饿度", bf.hunger, (242, 184, 86)),
+                )):
+                    yy = extra_y + idx * 24
+                    surf.blit(self.font_small.render(lbl, True, (194, 220, 204)), (panel.x + 14, yy))
+                    bx0, bw0 = panel.x + 74, 178
+                    pygame.draw.rect(surf, (28, 48, 40), (bx0, yy + 2, bw0, 10), border_radius=4)
+                    if val > 0.01:
+                        pygame.draw.rect(surf, bar_c, (bx0, yy + 2, max(4, int(bw0 * val)), 10),
+                                         border_radius=4)
+
                 notes = [
-                    "GF 巨纤维·逃逸: 初遇170/习惯化70",
-                    "CX 中央复合体·巡航: 左右竞争",
-                    "REST 歇息: 悬停食饵→降落进食",
-                    "超阈值(-52mV)发放; 条=距发放",
-                    "tau: GF.05 CX.25 REST.6秒",
+                    "GF 巨纤维逃逸: 初遇170 / 习惯化70",
+                    "CX 中央复合体: 左右振荡器竞合巡航",
+                    "REST 歇息闸门: 悬停食饵上方降落",
+                    "习惯化越高越敢近距离抢食，跃影清零",
                 ]
-                ny = panel.y + 130
-                pygame.draw.line(surf, (60, 84, 66), (panel.x + 12, ny - 8),
-                                 (panel.x + panel.w - 12, ny - 8), 1)
+                ny = extra_y + 58
+                pygame.draw.line(surf, (76, 114, 96), (panel.x + 14, ny - 6),
+                                 (panel.right - 14, ny - 6), 1)
                 for i, s in enumerate(notes):
-                    note = self.font_small.render(s, True, (186, 208, 192))
-                    surf.blit(note, (panel.x + 12, ny + i * 17))
+                    note = self.font_small.render(s, True, (180, 206, 190))
+                    surf.blit(note, (panel.x + 14, ny + i * 20))
+
+        # ---- 4. 底部半透明控制提示胶囊 ----
+        if self.show_hints:
+            hint_str = "WASD 游动 · 长按空格 蓄力跳 · 单击/F 吐舌 · 拖曳/滚轮 视角 · B 神经 · C 追踪 · H 隐藏提示"
+            hint_surf = self.font_small.render(hint_str, True, (218, 238, 226))
+            hr = hint_surf.get_rect(midbottom=(W // 2, H - 14))
+            hpill = hr.inflate(26, 10)
+            self._glass_rect(surf, hpill, fill=(8, 26, 22, 165), border=(128, 190, 166, 86), radius=12)
+            surf.blit(hint_surf, hr)
+
+        # ---- 5. 暂停与说明浮层 ----
+        if self.paused:
+            dim = pygame.Surface((W, H), pygame.SRCALPHA)
+            dim.fill((6, 18, 15, 110))
+            surf.blit(dim, (0, 0))
+            box = pygame.Rect(W // 2 - 220, H // 2 - 145, 440, 290)
+            self._glass_rect(surf, box, fill=(10, 32, 27, 225), border=(152, 218, 188, 150), radius=18)
+            t_pause = self.font_big.render("已暂停 · 果蝇池塘 3D", True, (244, 252, 244))
+            surf.blit(t_pause, t_pause.get_rect(midtop=(box.centerx, box.y + 22)))
+            stat_s = self.font.render(f"得分 {self.score:,} · 捕食 {self.frog.eaten} · 最高连击 ×{max(1, self.best_combo)}",
+                                      True, GOLD)
+            surf.blit(stat_s, stat_s.get_rect(midtop=(box.centerx, box.y + 68)))
+            tips = [
+                "· WASD / 方向键：池中游动与转向",
+                "· 长按空格：蓄力预览抛物落点后起跳压杀",
+                "· 左键单击 / F：瞄准或自由挥舌捕食",
+                "· 金色框为脉冲神经网络果蝇（捕获 +300×连击）",
+                "· 右键拖动旋转 · 左键拖动平移 · 滚轮缩放",
+            ]
+            for i, line in enumerate(tips):
+                ls = self.font_small.render(line, True, (206, 230, 216))
+                surf.blit(ls, (box.x + 36, box.y + 108 + i * 24))
+            res_rect = pygame.Rect(box.centerx - 82, box.bottom - 54, 164, 36)
+            self._glass_rect(surf, res_rect, fill=(92, 196, 144, 90), border=(150, 240, 192, 200), radius=10)
+            rl = self.font.render("继续游戏 [P]", True, (246, 254, 248))
+            surf.blit(rl, rl.get_rect(center=res_rect.center))
+            self._ui_buttons.append((res_rect, "resume"))
 
     # ---------- 主循环 ----------
     def _apply_display(self):
@@ -1005,29 +1312,41 @@ class Game:
     def run(self):
         clock = pygame.time.Clock()
         running = True
+        self._pending_jump = None
         while running:
             dt = min(clock.tick(FPS) / 1000.0, 1 / 20)
             tongue_cmd = False
             quit_req = False
             for e in pygame.event.get():
-                tongue_cmd, quit_req = self.handle_event(e)
-                if quit_req:
-                    running = False
+                t_cmd, q_req = self.handle_event(e)
+                tongue_cmd = tongue_cmd or t_cmd
+                quit_req = quit_req or q_req
             keys = pygame.key.get_pressed()
             ix = (keys[pygame.K_RIGHT] + keys[pygame.K_d]
                   - keys[pygame.K_LEFT] - keys[pygame.K_a])
             iy = (keys[pygame.K_UP] + keys[pygame.K_w]
                   - keys[pygame.K_DOWN] - keys[pygame.K_s])
-            # 屏幕方向 → 世界方向（固定镜头）：按上=往画面深处游
             ff = V2(self.cam.fwd.x, self.cam.fwd.y)
             if ff.length_squared() < 1e-6:
                 ff = V2(0, 1)
             ff.normalize_ip()
-            fr = V2(ff.y, -ff.x)                     # 镜头水平右方向
+            fr = V2(ff.y, -ff.x)
             move = ff * iy + fr * ix
             if move.length_squared() > 1:
                 move = move.normalize()
-            self.simulate(dt, move, keys[pygame.K_SPACE], tongue_cmd)
+
+            if self._charging and keys[pygame.K_SPACE] and not self.paused and not self.autopilot:
+                self.jump_charge = min(1.0, self.jump_charge + dt / 0.55)
+            else:
+                self._charging = False
+            jump_cmd = False
+            jump_pw = 1.0
+            if self._pending_jump is not None:
+                jump_cmd = True
+                jump_pw = self._pending_jump
+                self._pending_jump = None
+
+            self.simulate(dt, move, jump_cmd, tongue_cmd, jump_power=jump_pw)
             self.draw()
             pygame.display.flip()
         pygame.quit()
