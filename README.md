@@ -67,9 +67,12 @@ MuJoCo model and renders it offline. They share no code beyond `V3 = pygame.math
 | Audio | [`sounds.py`](sounds.py) | 127 | Procedural synthesis at 22.05 kHz (croak, splash, crunch, wing buzz, tongue snap) |
 | FlyGym bridge | [`real_fly_demo.py`](real_fly_demo.py) | 166 | Composes NeuroMechFly in MuJoCo, renders body + retina readouts |
 
-Runtime invariants: window 1280 × 800 (`SCALED │ RESIZABLE`), 60 FPS cap, simulation timestep
-clamped to 1/20 s to survive stalls, world units are ~mm-equivalent pond units, and every
-randomised layout is seeded.
+Runtime invariants: the window renders at its **native pixel size** (`pygame.Window` with
+`allow_high_dpi`, so a 1280 × 800-point window is 2560 × 1600 px on Retina — no blurry upscale);
+the HUD is laid out for a 1280 × 800 design resolution and scaled, and the 3D world can be rendered
+at 1.0 / 0.75 / 0.5 of native pixels with `K` (`--res-scale` on the command line) to trade sharpness
+for frame rate. 60 FPS cap, simulation timestep clamped to 1/20 s to survive stalls, world units are
+~mm-equivalent pond units, and every randomised layout is seeded.
 
 ## 2 · The spiking agent
 
@@ -128,11 +131,13 @@ among themselves as usual, and then scaled back down into the scene. Silhouettes
 anti-aliased, a creature never z-fights with itself, and it costs the scene a single draw item.
 
 **Progressive anti-aliasing.** The static bank props depend only on the camera, so they live in a
-cached image: once the camera rests for ~6 frames the cache is re-rendered at 2x and scaled back,
-which smooths every sand/grass/bush outline; while orbiting it stays at 1x to keep the drag
-responsive. Shapes that move every frame (lily pads) get an anti-aliased outline drawn over the
-fill along the same edge. The water follows the same idea — analytic at 1/2 resolution when still,
-1/3 while the camera moves, which halves the cost during orbit and is invisible in motion.
+cached image: once the camera rests for ~6 frames the cache is re-rendered supersampled and scaled
+back, which smooths every sand/grass/bush outline (2x at the 1280 × 800 design resolution, stepping
+down towards 1x on very large viewports so the one-off cost stays bounded); while orbiting it stays
+at native 1x to keep the drag responsive. Shapes that move every frame (lily pads) get an
+anti-aliased outline drawn over the fill along the same edge. The water follows the same idea —
+analytic at 1/2 of the design resolution when still, 1/3 while the camera moves, regardless of how
+many physical pixels the window has, which halves the cost during orbit and is invisible in motion.
 
 **Materials.** A single world-space key light (`LIGHT_XY`) drives all shading, so highlights stay
 consistent under camera orbit:
@@ -147,11 +152,14 @@ consistent under camera orbit:
 | `soft_shadow()` | every grounded object | cached radial-falloff sprite scaled to the projected ellipse |
 | `flat_polygon()` / `segment()` / `polyline()` | water, veins, stems, tongue | flat fill with depth bias |
 
-Measured cost, headless software rendering with the entire pond in frame and a still camera:
-**≈ 24 ms/frame** (1280 × 800 dummy SDL, Python 3.14, pygame-ce 2.5.8); orbiting the camera
-costs ≈ 42 ms/frame because both the bank cache and the water plane are rebuilt. The water image
-is rebuilt every 3rd frame (caustics are slow-moving) and the static bank layer only when the
-camera rig changes — those two caches are where the headroom comes from.
+Measured cost, software rendering with the entire pond in frame and a still camera on an
+Apple M2 (Python 3.14, pygame-ce 2.5.8): **≈ 35 ms/frame** at 1280 × 800 and **≈ 54 ms/frame**
+at the 2560 × 1600 native Retina surface — four times the pixels for roughly the same frame time,
+because the cost is dominated by per-primitive NumPy call overhead and the per-pixel passes sample
+in design-resolution pixels. Orbiting the camera costs ≈ 83 ms/frame (1280 × 800) / ≈ 110 ms
+(2560 × 1600) because both the bank cache and the water plane are rebuilt. The water image is
+rebuilt every 4th frame (caustics are slow-moving) and the static bank layer only when the camera
+rig changes — those two caches are where the headroom comes from.
 
 ## 4 · Scenery, modelling and materials
 
@@ -307,8 +315,13 @@ Requires Python 3.10+ (developed on 3.14); dependencies are `pygame-ce` and `num
 | Left-drag | pan camera | grab-style pan, speed ∝ zoom |
 | Right-drag | orbit camera | yaw free, pitch clamped 18°–62° |
 | Wheel | zoom | distance clamped 420–3200, default 1526 |
-| `B` | neural panel | GF / CX_L / CX_R / REST activation bars + legend |
-| `M` / `F11` / `Esc` | mute / fullscreen / quit | — |
+| `B` | brain monitor | live GF / CX_L / CX_R / REST activation bars, habituation/hunger & legend |
+| `C` | cycle camera | cycle `视角·自由` (free) / `视角·青蛙` (frog) / `视角·脑蝇` (neural fly) |
+| `T` | autopilot | toggle autopilot hunting demo (avoids `WASD` movement conflict) |
+| `R` | reset camera | restore default over-the-shoulder view |
+| `K` | quality preset | 原生 / 均衡 / 流畅: world rendered at 1.0 / 0.75 / 0.5 of the window's native pixels, HUD always native |
+| `M` / `P` / `H` | sound / pause / hints | toggle audio, pause overlay, and bottom hint pill |
+| `F11` / `Esc` | fullscreen / quit | — |
 
 ## 8 · Verification
 

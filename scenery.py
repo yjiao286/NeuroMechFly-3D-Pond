@@ -14,7 +14,7 @@ import pygame
 
 from render3d import (LIGHT_XY, Painter, SoftZCanvas, V3, add_light, clamp,
                       dome, draw_mesh, flat_polygon, limb, mix, polyline,
-                      segment, shade, soft_shadow, sphere)
+                      segment, shade, soft_shadow, sphere, view_scale)
 
 POND_W2, POND_H2 = 620, 350          # 池塘半宽 / 半高（世界单位）
 WATER_S = (28, 74, 64)
@@ -253,8 +253,8 @@ def draw_sky(surf, cam, t):
 
 
 # ---------------------------------------------------------------- 水面(有机距离场 + 焦散 + 阳光闪点)
-WATER_Q = 2
-WATER_Q_MOVING = 3
+WATER_Q = 2                              # 镜头静止时的采样步长(单位: 设计分辨率像素)
+WATER_Q_MOVING = 3                       # 镜头运动时的采样步长(每帧重算, 采更稀)
 DEEP = (26, 66, 58)                      # 池心深水
 MID_WATER = (46, 102, 86)                # 中段翡翠绿
 SHALLOW = (122, 162, 122)                # 近岸浅水(透出沙底)
@@ -282,28 +282,47 @@ def _organic_shallow_field(mask, iters=12):
     if h < 4 or w < 4:
         return d
     for _ in range(iters):
-        core = (d[:-2, :-2] + d[:-2, 1:-1] + d[:-2, 2:]
-                + d[1:-1, :-2] + d[1:-1, 1:-1] + d[1:-1, 2:]
-                + d[2:, :-2] + d[2:, 1:-1] + d[2:, 2:]) * (1.0 / 9.0)
-        d[1:-1, 1:-1] = np.where(mask[1:-1, 1:-1], core, 0.0)
+        # 同样的左到右求和顺序，只是改成原地累加：少分配 9 个整幅临时数组
+        core = d[:-2, :-2].copy()
+        core += d[:-2, 1:-1]
+        core += d[:-2, 2:]
+        core += d[1:-1, :-2]
+        core += d[1:-1, 1:-1]
+        core += d[1:-1, 2:]
+        core += d[2:, :-2]
+        core += d[2:, 1:-1]
+        core += d[2:, 2:]
+        core *= (1.0 / 9.0)
+        np.copyto(d[1:-1, 1:-1], core, where=mask[1:-1, 1:-1])
     return np.clip(1.0 - d, 0.0, 1.0) ** 0.85
 
 
 def _water_plane(cam, q=WATER_Q):
-    """屏幕像素 → 水面世界坐标 + 有机浅水场 + 基础水色(按机位缓存)。"""
+    """屏幕像素 → 水面世界坐标 + 有机浅水场 + 基础水色(按机位缓存)。
+
+    q 以设计分辨率像素计, 实际步长 = q × view_scale(cam): 采样数不随 Retina 2x
+    这类高像素密度视口成倍增长, 这块最贵的逐像素开销在 4K 屏上也不会翻倍。
+    缓存项里同时存放焦散要用到的"只跟机位有关"的采样点与三角函数表, 每次动画
+    更新只需叠加随时间变化的相位。
+    """
+    k = view_scale(cam)
+    iters = 14 if float(q) == float(WATER_Q) else 9
+    q = float(q) * k
     key = (round(cam.pos.x, 2), round(cam.pos.y, 2), round(cam.pos.z, 2),
            round(cam.fwd.x, 4), round(cam.fwd.y, 4), round(cam.fwd.z, 4),
            round(cam.right.x, 4), round(cam.right.y, 4), round(cam.right.z, 4),
            round(cam.up.x, 4), round(cam.up.y, 4), round(cam.up.z, 4),
-           round(cam.focal, 1), cam.w, cam.h, q)
+           round(cam.focal, 1), cam.w, cam.h, round(q, 4))
     hit = _WATER_CACHE.get(key)
     if hit is not None:
         return hit
-    w, h = max(1, cam.w // q), max(1, cam.h // q)
+    w, h = max(1, int(cam.w // q)), max(1, int(cam.h // q))
     px = (np.arange(w) + 0.5) * q
     py = (np.arange(h) + 0.5) * q
-    X = (px - cam.cx) / cam.focal
-    Y = -(py - cam.cy) / cam.focal
+    # 整个水色场用 float32 计算：世界坐标范围只有几千，精度足够，
+    # 镜头运动时每帧都要重算这一块，float64 的超越函数要慢 5 倍以上
+    X = ((px - cam.cx) / cam.focal).astype(np.float32)
+    Y = (-(py - cam.cy) / cam.focal).astype(np.float32)
     rx, ry, rz = cam.right
     ux, uy, uz = cam.up
     fx, fy, fz = cam.fwd
@@ -313,41 +332,110 @@ def _water_plane(cam, q=WATER_Q):
     with np.errstate(divide="ignore", invalid="ignore"):
         tt = np.where(Dz < -1e-4, -cam.pos.z / Dz, np.inf)
     tt = np.where(np.isfinite(tt), tt, 0.0).astype(np.float32)
-    wx = cam.pos.x + Dx * tt
-    wy = cam.pos.y + Dy * tt
     mask = _shore_mask(q, w, h, cam) & (tt > 0.0)
-    nrm = np.sqrt(Dx * Dx + Dy * Dy + Dz * Dz)
-    graze = np.clip(1.0 - np.abs(Dz) / np.maximum(nrm, 1e-6), 0.0, 1.0) ** 2.2
+    shallow = _organic_shallow_field(mask, iters=iters)
 
-    shallow = _organic_shallow_field(mask, iters=14 if q == WATER_Q else 9)
+    # 水色只在池内的采样点上计算（池外 alpha=0，颜色用不上），
+    # 比在整幅网格上算少一半以上的工作量
+    ys, xs = np.nonzero(mask)
+    idx = (ys * w + xs).astype(np.intp)
+    mtt = tt[ys, xs]
+    mdx, mdy, mdz = Dx[ys, xs], Dy[ys, xs], Dz[ys, xs]
+    mx = (cam.pos.x + mdx * mtt).astype(np.float32, copy=False)
+    my = (cam.pos.y + mdy * mtt).astype(np.float32, copy=False)
+    ms = shallow[ys, xs]
+    graze = np.clip(1.0 - np.abs(mdz) / np.maximum(np.sqrt(mdx * mdx + mdy * mdy + mdz * mdz), 1e-6),
+                    0.0, 1.0) ** 2.2
+
     # 中深过渡 + 浅水贴岸渐变
-    rr = np.sqrt((wx / POND_W2) ** 2 + (wy / POND_H2) ** 2)
+    rr = np.sqrt((mx / POND_W2) ** 2 + (my / POND_H2) ** 2)
     mid_f = np.clip(rr * 1.15 - 0.10, 0.0, 1.0)
     deep_c = np.array(DEEP, np.float32)
     mid_c = np.array(MID_WATER, np.float32)
     near_c = np.array(SHALLOW, np.float32)
     sky_c = np.array(SKY_REFLECT, np.float32)
 
-    col = deep_c + (mid_c - deep_c) * mid_f[..., None]
-    col = col + (near_c - col) * shallow[..., None]
+    col = deep_c + (mid_c - deep_c) * mid_f[:, None]
+    col = col + (near_c - col) * ms[:, None]
     # 浅滩水底淡淡沙斑纹理
-    bed_mottle = 0.5 + 0.5 * np.sin(wx * 0.055 + np.cos(wy * 0.042)) * np.cos(wy * 0.062)
-    col = col * (1.0 + 0.08 * shallow * (bed_mottle - 0.5))[..., None]
+    bed_mottle = 0.5 + 0.5 * np.sin(mx * 0.055 + np.cos(my * 0.042)) * np.cos(my * 0.062)
+    col = col * (1.0 + 0.08 * ms * (bed_mottle - 0.5))[:, None]
     # 菲涅尔天空掠射反射
-    col = col + (sky_c - col) * (graze * 0.28)[..., None]
+    col = col + (sky_c - col) * (graze * 0.28)[:, None]
     # 大尺度涌浪微光
-    swell = 0.5 + 0.5 * np.sin(wx * 0.0046) * np.sin(wy * 0.0054)
-    col = col * (0.96 + 0.08 * swell)[..., None]
+    swell = 0.5 + 0.5 * np.sin(mx * 0.0046) * np.sin(my * 0.0054)
+    col = col * (0.96 + 0.08 * swell)[:, None]
 
     base = np.zeros((h, w, 4), np.uint8)
-    base[..., :3] = np.clip(col, 0, 255).astype(np.uint8)
-    base[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
-    hit = {"base": base, "wx": wx, "wy": wy, "mask": mask, "shallow": shallow,
-           "size": (w, h), "q": q}
+    if xs.size:
+        base[ys, xs, :3] = np.clip(col, 0, 255).astype(np.uint8)
+        base[ys, xs, 3] = 255
+
+    # 只跟机位有关、每帧都要用的量在这里一次算好
+    box = ((int(xs.min() * q), int(ys.min() * q),
+            int(xs.max() * q + q), int(ys.max() * q + q))
+           if xs.size else (0, 0, 0, 0))
+    hit = {"base": base, "size": (w, h), "q": q,
+           "idx": idx,
+           # u = mx*0.028 + 0.95·sin(my*0.011 + t·0.20) + 0.45·sin(mx*0.008 − t·0.13)
+           "u0": mx * 0.028, "ua_s": np.sin(my * 0.011), "ua_c": np.cos(my * 0.011),
+           "ub_s": np.sin(mx * 0.008), "ub_c": np.cos(mx * 0.008),
+           # v = my*0.024 + 0.95·sin(mx*0.013 − t·0.17) + 0.45·sin(my*0.009 + t·0.15)
+           "v0": my * 0.024, "va_s": np.sin(mx * 0.013), "va_c": np.cos(mx * 0.013),
+           "vb_s": np.sin(my * 0.009), "vb_c": np.cos(my * 0.009),
+           "gain": 0.46 * (0.28 + 0.72 * ms),
+           "s1_a": mx * 0.052 + my * 0.071, "s1_b": np.sin(my * 0.02),
+           "s2_a": mx * 0.083 - my * 0.044, "s2_b": np.cos(mx * 0.025),
+           "box": box}
     if len(_WATER_CACHE) > 8:
         _WATER_CACHE.clear()
     _WATER_CACHE[key] = hit
     return hit
+
+
+def _water_frame(wp, t):
+    """在缓存的水色上叠加当前时刻的双层阳光焦散 + 斜向闪点, 返回 RGBA 字节数组。
+
+    和角公式把 sin(相位 + t·ω) 拆成"缓存的 sin/cos(相位) × 标量", 每次更新从
+    10 次超越函数降到 4 次; 整数次幂用连乘代替逐元素 pow()。
+    """
+    arr = wp["base"].copy()
+    idx = wp["idx"]
+    if idx.size == 0:
+        return arr
+    c1, s1p = math.cos(t * 0.20), math.sin(t * 0.20)
+    c2, s2p = math.cos(t * 0.13), math.sin(t * 0.13)
+    u = (wp["u0"] + 0.95 * (wp["ua_s"] * c1 + wp["ua_c"] * s1p)
+         + 0.45 * (wp["ub_s"] * c2 - wp["ub_c"] * s2p))
+    c3, s3p = math.cos(t * 0.17), math.sin(t * 0.17)
+    c4, s4p = math.cos(t * 0.15), math.sin(t * 0.15)
+    v = (wp["v0"] + 0.95 * (wp["va_s"] * c3 - wp["va_c"] * s3p)
+         + 0.45 * (wp["vb_s"] * c4 + wp["vb_c"] * s4p))
+
+    au = np.abs(np.sin(u))
+    av = np.abs(np.sin(v))
+    au2, av2 = au * au, av * av
+    au4, av4 = au2 * au2, av2 * av2
+    au8, av8 = au4 * au4, av4 * av4
+    l1 = (au8 * au8) * au2                  # |sin u|^18
+    l2 = (av8 * av8) * av2
+    glow = np.clip(l1 + l2 + 1.6 * l1 * l2, 0.0, 1.0) * wp["gain"]
+
+    # 非对称斜向微光涟漪闪点（避免规则网格点阵）
+    s1 = np.sin(wp["s1_a"] + (t * 1.35) + wp["s1_b"])
+    s2 = np.cos(wp["s2_a"] - t * 1.15 + wp["s2_b"])
+    cc = np.clip(s1 * s2, 0.0, 1.0)
+    cc2 = cc * cc
+    cc4 = cc2 * cc2
+    sparkle = ((cc4 * cc4) * cc4) * cc2 * 0.28   # clip(s1·s2)^14
+
+    sub = arr.reshape(-1, 4)[idx]
+    rgb = sub[:, :3].astype(np.float32)
+    glint = np.array(GLINT, np.float32)
+    rgb += (glint - rgb) * np.clip(glow * 0.36 + sparkle * 0.25, 0.0, 0.65)[:, None]
+    sub[:, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+    arr.reshape(-1, 4)[idx] = sub
+    return arr
 
 
 def draw_pond(painter, cam, t, moving=False):
@@ -355,39 +443,19 @@ def draw_pond(painter, cam, t, moving=False):
     wp = _water_plane(cam, WATER_Q_MOVING if moving else WATER_Q)
     st = wp
     if st.get("surf") is None or st.get("age", 0) >= 4:
-        wx, wy, mask, shallow = wp["wx"], wp["wy"], wp["mask"], wp["shallow"]
-        arr = wp["base"].copy()
-        if mask.any():
-            mx, my, ms = wx[mask], wy[mask], shallow[mask]
-            u = (mx * 0.028 + 0.95 * np.sin(my * 0.011 + t * 0.20)
-                 + 0.45 * np.sin(mx * 0.008 - t * 0.13))
-            v = (my * 0.024 + 0.95 * np.sin(mx * 0.013 - t * 0.17)
-                 + 0.45 * np.sin(my * 0.009 + t * 0.15))
-            l1 = np.abs(np.sin(u)) ** 18
-            l2 = np.abs(np.sin(v)) ** 18
-            glow = np.clip(l1 + l2 + 1.6 * l1 * l2, 0.0, 1.0) * 0.46 * (0.28 + 0.72 * ms)
-
-            # 非对称斜向微光涟漪闪点（避免规则网格点阵）
-            s1 = np.sin(mx * 0.052 + my * 0.071 + t * 1.35 + np.sin(my * 0.02))
-            s2 = np.cos(mx * 0.083 - my * 0.044 - t * 1.15 + np.cos(mx * 0.025))
-            sparkle = (np.clip(s1 * s2, 0.0, 1.0) ** 14) * 0.28
-
-            sub = arr[mask]
-            rgb = sub[:, :3].astype(np.float32)
-            glint = np.array(GLINT, np.float32)
-            rgb += (glint - rgb) * np.clip(glow * 0.36 + sparkle * 0.25, 0.0, 0.65)[:, None]
-            sub[:, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
-            arr[mask] = sub
+        arr = _water_frame(wp, t)
         surf = pygame.image.frombuffer(arr.tobytes(), wp["size"], "RGBA")
-        st["surf"] = pygame.transform.smoothscale(surf, (cam.w, cam.h))
-        ys, xs = np.nonzero(mask)
-        q = wp["q"]
-        st["box"] = ((int(xs.min()) * q, int(ys.min()) * q,
-                      int(xs.max()) * q + q, int(ys.max()) * q + q)
-                     if xs.size else (0, 0, 0, 0))
+        img = pygame.transform.smoothscale(surf, (cam.w, cam.h))
+        # 转成显示格式：RGBA 字节序表面整幅贴回屏幕会走逐像素慢速混合
+        if pygame.display.get_init():
+            try:
+                img = img.convert_alpha()
+            except pygame.error:
+                pass
+        st["surf"] = img
         st["age"] = 0
     st["age"] = st.get("age", 0) + 1
-    img, (bx0, by0, bx1, by1) = st["surf"], st["box"]
+    img, (bx0, by0, bx1, by1) = st["surf"], wp["box"]
     if bx1 > bx0:
         rect = pygame.Rect(bx0, by0, bx1 - bx0, by1 - by0).clip(pygame.Rect(0, 0, cam.w, cam.h))
         painter.add(1e9, lambda s, img=img, rect=rect: s.blit(img, rect.topleft, rect),

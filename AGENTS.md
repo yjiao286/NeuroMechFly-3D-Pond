@@ -33,8 +33,10 @@ Repository guide for coding agents working in **NeuroMechFly-3D-Pond** — a 3D 
 - **Bias sign convention**: Across all primitives (`sphere`, `flat_polygon`, `loft`, `limb`, `draw_mesh`, `SoftZCanvas`), positive `bias > 0` pulls an item visually closer to the camera (`depth - bias`). Both thin and capsule branches of `limb()` must keep the exact same sign.
 
 ### 2. Static Bank & Water Caching
-- `Game._paint_bank_base()` caches `scenery.draw_beach_base` + `scenery.draw_bank_base` per camera pose (`1x` while moving, `2x` supersampled once stationary for >5 frames). Heavy static `SoftZCanvas` boulders/bushes inside `draw_bank_base()` therefore incur zero per-frame cost during steady play.
-- Note `SubCamera` carries `ss`: screen-bounds clamping in `SoftZCanvas` uses `cam.w * getattr(cam, "ss", 1.0)` so `2x` bank renders are never clipped to `1x` bounds.
+- `Game._paint_bank_base()` caches `scenery.draw_beach_base` + `scenery.draw_bank_base` per camera pose: native viewport resolution (`ss = 1`) while moving, then one supersampled re-render (`ss_still`) once stationary for >5 frames. `ss_still` starts at `2x` and steps down (`0.25` at a time, floor `1x`) until `cam.w * ss * cam.h * ss <= 1e7` samples, so the one-off hitch stays bounded on 4K/Retina viewports. Heavy static `SoftZCanvas` boulders/bushes inside `draw_bank_base()` therefore incur zero per-frame cost during steady play.
+- Note `SubCamera` carries `ss`: screen-bounds clamping in `SoftZCanvas` uses `cam.w * getattr(cam, "ss", 1.0)` so supersampled bank renders are never clipped to `1x` bounds. `ss` may be fractional; `_render_bank()` smoothscales the cache back to the viewport size.
+- `scenery._water_plane()` samples the water shader in **design-resolution pixels**: `q = WATER_Q * view_scale(cam)`, so the sample count (and the cost of this heaviest per-pixel pass) is identical on a 1280x800 and on a 2560x1600 viewport. Per-pose tables (sample indices, sin/cos phases) are cached in `_WATER_CACHE`; `_water_frame()` only adds the time-varying phase.
+- `render3d.offscreen()` culls polygons whose bounding box misses the target surface. The far terrain rings project tens of thousands of pixels above the frame; without the cull `pygame.draw.polygon` burns ~25 ms per bank render on invisible scanlines.
 - `_water_plane()` caches pixel-shader ray intersections and organic shore-distance shallows per camera pose; `draw_pond()` updates animated caustics every 4 frames.
 
 ### 3. Shared Gameplay & Geometry Constants
@@ -48,9 +50,19 @@ Do not break these cross-module contracts when editing models or scenery:
 ### 4. `SoftZCanvas` Guidelines
 - `SoftZCanvas` matches `Camera3D` / `SubCamera` perspective rays in object-local coordinates.
 - Elevated grooming/lunge fly forelegs and Z-tested wings/bristles rely on true Z-buffering (`zbuf`) and small positive `z_bias` (`0.2..0.35`).
-- Keep `lod_close` gating (`max(bw, bh) >= 80` for flies, `>= 120` for frog) so close-ups get full anatomical detail while gameplay distance stays fast.
+- Keep `lod_close` gating (`max(bw, bh) >= 80 * view_scale(cam)` for flies, `>= 120 * view_scale(cam)` for frog) so close-ups get full anatomical detail while gameplay distance stays fast. The threshold is in design-resolution pixels: a Retina 2x viewport shows detail at the same on-screen size as 1280x800 instead of putting every fly in high-detail mode.
+- Surfaces built with `pygame.image.frombuffer(..., "RGBA")` (SoftZCanvas output, water) **must** be `convert_alpha()`-ed before they are blitted to the screen. An RGBA-byte-order source falls back to pygame's generic per-pixel blend (6–15x slower than the display-format SIMD path).
+- SoftZCanvas keeps its G-buffer interleaved (`g[..., 0:11]` = px py pz nx ny nz rgb spec ao; `px/py/...` are views). `finish()` gathers hit pixels once; keep it that way. Use `_ipow()` for integer powers — NumPy's `**` calls per-element `pow()`.
 
-### 5. Behavioral & SNN Invariants
+### 5. Display, Resolution & Quality
+- `main.W, H = 1280, 800` is the **design resolution**: every HUD pixel constant, font size and layout anchor is written against it and scaled through `Game.u()` (HUD → screen pixels) / `Game.uw()` (→ world-layer pixels). Never use `W`/`H` as the actual surface size — read `Game.world.get_size()` / `self.cam.w/h`.
+- Windowed mode creates a `pygame.Window(WIN_SIZE, resizable=True, allow_high_dpi=True)` and draws into `win.get_surface()`, which is the window's **native pixel** surface on HiDPI displays (1280x800 pt window → 2560x1600 px on Retina). No `SCALED` upscaling. `Game(headless=True)` still uses `pygame.display.set_mode((W, H))` under the dummy driver, so tools/probes are unchanged.
+- `Game._sync_viewport()` (called at the top of `draw()`, no-op when sizes are unchanged) derives everything from the current surface size: world-layer size, `cam.set_viewport(w, h, FOCAL * h / H)` (vertical FOV fixed; other aspect ratios just show more/less at the sides), HUD scale `ui = min(sw / W, sh / H)` (tightest axis so the button bar/panels always fit), fonts, and mouse mapping. `view_scale(cam) = cam.h / H` is the factor every screen-pixel threshold must be multiplied by.
+- Quality presets (`QUALITY_PRESETS`: 原生 1.0 / 均衡 0.75 / 流畅 0.5, cycled with `K` or the top-right button, or `main.py --res-scale 0.5`): the 3D world is rendered into `Game.world` at that fraction of the native pixels and smoothscaled onto the screen; the HUD is always drawn at native resolution afterwards. The window surface carries an alpha channel and is presented with blending — after the upscale `draw()` pins the screen alpha to 255 (`BLEND_RGBA_MAX`), otherwise the frame shows black.
+- Mouse events arrive in points (not pixels). Use `Game._screen_pos()` for HUD hit-testing, `Game._cam_pos()` (design pixels) for camera drag deltas so orbit/pan sensitivity is independent of pixel density.
+- `Game.run()` must `break` on the `quit_req` returned by `handle_event()` (Esc / window close). With a `pygame.Window` the surface is gone once the window is destroyed, so a loop that ignores it hangs.
+
+### 6. Behavioral & SNN Invariants
 - `Game` maintains 1 `BrainFly` (gold-bracketed) and 8 `ScriptedFly` instances (`TARGET_FLIES = 9`).
 - `BrainFly` Giant Fiber (`GF`) habituates to a stationary nearby frog (`hab`) and resets `hab = 0` on an overhead jump shadow (`frog_airborne=True`).
 - On `Game(headless=True)`, keep `hitstop = 0.0` and keep `Frog.update(..., jump=True)` immediate so deterministic probes and `--selftest` stay fast and consistent.
@@ -65,8 +77,9 @@ Always use the project virtual environment `.venv/bin/python`:
 # Double-click in Finder or run interactive 3D pond simulation via launcher
 ./start_pond.command
 
-# Run interactive 3D pond simulation
+# Run interactive 3D pond simulation (window renders at native pixel size; K cycles quality)
 .venv/bin/python main.py
+.venv/bin/python main.py --res-scale 0.5      # 世界层按原生像素的 50% 渲染（HUD 仍为原生）
 
 # Render multi-angle 3D inspection sheets to /tmp/pond-views/
 .venv/bin/python tools/preview.py frog close fly pond wide

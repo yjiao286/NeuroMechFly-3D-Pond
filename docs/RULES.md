@@ -18,7 +18,7 @@ Contents: [World](#1--world-and-time) · [Pads & crumbs](#2--lily-pads-and-crumb
 
 | Rule | Value | Location |
 |---|---|---|
-| Window / frame rate | 1280×800 @ 60 FPS (frame length capped at 1/20 s — slow motion on frame drops, never time jumps) | `main.py` `W,H,FPS` |
+| Window / frame rate | Rendered at the window's native pixel size (Retina/HiDPI aware; 1280×800-pt window → 2560×1600 px). HUD is laid out for a 1280×800 design resolution and scaled; the 3D world can be rendered at 1.0 / 0.75 / 0.5 of native pixels (`K` or `--res-scale`). 60 FPS cap, frame length capped at 1/20 s — slow motion on frame drops, never time jumps | `main.py` `W,H,FPS,QUALITY_PRESETS` |
 | Pond surface | ±620 × ±350 world units | `scenery.py` `POND_W2/H2` |
 | Activity bounds | frog and flies confined to ±545 × ±285; crossing pushes back and flips heading 180° | `main.py` `MARGIN_X/Y` |
 | Ground height | on a lily pad = pad surface (bobs with the wave); otherwise water level z=0 | `main.py` `ground_z()` |
@@ -196,9 +196,10 @@ tongues inside range, jump-predicts landings.
 
 - Over-the-shoulder camera: target (80,100), yaw 225°, elevation 25° (adjustable 18°–62°),
   distance 1526 (wheel 420–3200).
-- Keys: WASD/arrows swim · Space jump · F/click tongue · B brain panel · M mute · F11
-  fullscreen · Esc quit; left-drag pan · right-drag orbit · wheel zoom.
-- Brain panel (B): live activation and firing readout of the GF / CX_L / CX_R / REST circuits.
+- Keys: WASD/arrows swim · hold Space charge jump · F/click tongue · B brain monitor · C cycle camera ·
+  T autopilot · R reset camera · K quality preset (原生/均衡/流畅) · M sound · P pause · H hints ·
+  F11 fullscreen · Esc quit; left-drag pan · right-drag orbit · wheel zoom.
+- Brain monitor panel (B): live activation, firing, habituation & hunger readout of the GF / CX_L / CX_R / REST circuits.
 
 ## 11 · Quick tuning table
 

@@ -28,6 +28,15 @@ def shade(color, k):
             0 if b < 0 else (255 if b > 255 else b))
 
 
+def view_scale(cam):
+    """相机视口高度相对设计分辨率(H)的倍率。
+
+    屏幕像素相关的阈值(细节 LOD、水面采样步长)都应乘上它，这样在 Retina 2x
+    像素下"多大算近"、"采多少样"与 1280x800 时一致，渲染开销不随分辨率膨胀。
+    """
+    return cam.h / H
+
+
 def mix(a, b, f):
     """颜色线性插值: f=0 → a, f=1 → b。"""
     if f <= 0.0:
@@ -172,6 +181,16 @@ class Camera3D:
         self.cx, self.cy = cx, cy
         self.w, self.h = W, H
         self._calc()
+
+    def set_viewport(self, w, h, focal):
+        """切换渲染视口（窗口缩放 / 全屏 / 画质档位变化时调用）。
+
+        主点按设计比例重排 (cx=w/2, cy=0.44h)，焦距由调用方给出：保持竖直视场角
+        不变就能让 16:10 以外的窗口只是多看见/少看见两侧，而不是画面变形。
+        """
+        self.w, self.h = int(w), int(h)
+        self.focal = float(focal)
+        self.cx, self.cy = self.w / 2, self.h * 0.44
 
     def _calc(self):
         self.fwd = (self.target - self.pos).normalize()
@@ -377,6 +396,19 @@ def clip_near(pts, near):
     return out
 
 
+def offscreen(pts2d, cam):
+    """多边形是否整体落在绘制目标之外（可以整面跳过）。
+
+    pygame.draw.polygon 会沿多边形的整个竖向范围逐扫描线求交：远岸地形的外圈
+    能伸到画面上方几万像素处，一个这样的空面就要空转几百微秒。
+    """
+    ss = getattr(cam, "ss", 1.0)
+    xs = [p[0] for p in pts2d]
+    ys = [p[1] for p in pts2d]
+    return (max(xs) < -2.0 or min(xs) > cam.w * ss + 2.0
+            or max(ys) < -2.0 or min(ys) > cam.h * ss + 2.0)
+
+
 def flat_polygon(painter, cam, pts3, color, outline=None, owidth=2, bias=0.0, layer=4,
                  aa=False):
     """水平多边形（世界坐标点列），近平面裁剪后按平均深度排序。
@@ -399,7 +431,8 @@ def flat_polygon(painter, cam, pts3, color, outline=None, owidth=2, bias=0.0, la
         if o:
             pygame.draw.polygon(s, o, pts, w)
 
-    painter.add(depth - bias, draw, layer)
+    if not offscreen(pts2d, cam):
+        painter.add(depth - bias, draw, layer)
     return depth - bias
 
 
@@ -499,6 +532,8 @@ def draw_mesh(painter, cam, verts, faces, layer=4, bias=0.0, cull=True,
         else:
             pts2d = [(cx + focal * vx / vz, cy - focal * vy / vz)
                      for vx, vy, vz in f_vs]
+        if offscreen(pts2d, cam):
+            continue
 
         depth = sum(vz for _, _, vz in f_vs) / len(f_vs)
         f_spec = opts.get("spec", spec) if opts else spec
@@ -1002,6 +1037,24 @@ def limb(painter, cam, a, b, r0, color, bias=0.0, layer=4, taper=0.62,
 
 
 # ------------------------------------------------------------------ 逐像素解析 3D 软光栅画布
+def _norm3(a):
+    """(n, 3) 数组逐行模长。比 np.linalg.norm(axis=1) 快近一倍，且对列切片视图不复制。"""
+    return np.sqrt(a[:, 0] * a[:, 0] + a[:, 1] * a[:, 1] + a[:, 2] * a[:, 2])
+
+
+def _ipow(x, n):
+    """正整数次幂，用平方-乘实现。NumPy 的 `**` 走逐元素 pow()，比乘法慢一个数量级。"""
+    y = None
+    e = int(n)
+    while e > 0:
+        if e & 1:
+            y = x if y is None else y * x
+        e >>= 1
+        if e:
+            x = x * x
+    return y
+
+
 class SoftZCanvas:
     """纯 NumPy 逐像素深度缓冲 + 平滑粘土融合 + 物理启发式光照的 3D 雕刻画布。
 
@@ -1077,23 +1130,27 @@ class SoftZCanvas:
         dy_w *= inv_l
         dz_w *= inv_l
 
-        self.rdx = (dx_w * self.ax.x + dy_w * self.ax.y + dz_w * self.ax.z).astype(np.float32)
-        self.rdy = (dx_w * self.ay.x + dy_w * self.ay.y + dz_w * self.ay.z).astype(np.float32)
-        self.rdz = (dx_w * self.az.x + dy_w * self.az.y + dz_w * self.az.z).astype(np.float32)
+        # 射线方向三通道放在同一块内存里（rdx/rdy/rdz 是它的切片视图），
+        # finish() 取视向量时一次 gather 即可
+        self.rdir = np.empty((rh, rw, 3), np.float32)
+        self.rdx, self.rdy, self.rdz = self.rdir[..., 0], self.rdir[..., 1], self.rdir[..., 2]
+        np.copyto(self.rdx, dx_w * self.ax.x + dy_w * self.ax.y + dz_w * self.ax.z)
+        np.copyto(self.rdy, dx_w * self.ay.x + dy_w * self.ay.y + dz_w * self.ay.z)
+        np.copyto(self.rdz, dx_w * self.az.x + dy_w * self.az.y + dz_w * self.az.z)
 
         self.sun_l = (SUN_DIR.dot(self.ax), SUN_DIR.dot(self.ay), SUN_DIR.dot(self.az))
         self.up_l = (self.ax.z, self.ay.z, self.az.z)
 
         self.zbuf = np.full((rh, rw), 1e9, np.float32)
-        self.px = np.zeros((rh, rw), np.float32)
-        self.py = np.zeros((rh, rw), np.float32)
-        self.pz = np.zeros((rh, rw), np.float32)
-        self.nx = np.zeros((rh, rw), np.float32)
-        self.ny = np.zeros((rh, rw), np.float32)
-        self.nz = np.zeros((rh, rw), np.float32)
-        self.col = np.zeros((rh, rw, 3), np.float32)
-        self.spec = np.zeros((rh, rw), np.float32)
-        self.ao = np.ones((rh, rw), np.float32)
+        # 交错 G-Buffer：每像素 [px py pz nx ny nz r g b spec ao] 连续存放。
+        # px/py/pz/nx.../spec/ao 都是它的切片视图；finish() 对命中像素只做
+        # 一次布尔 gather 就能取回全部通道，而不是十次。
+        self.g = np.zeros((rh, rw, 11), np.float32)
+        self.px, self.py, self.pz = self.g[..., 0], self.g[..., 1], self.g[..., 2]
+        self.nx, self.ny, self.nz = self.g[..., 3], self.g[..., 4], self.g[..., 5]
+        self.col = self.g[..., 6:9]
+        self.spec, self.ao = self.g[..., 9], self.g[..., 10]
+        self.ao[:] = 1.0
         self.mat = np.zeros((rh, rw), np.uint8)
         self.active = True
 
@@ -1127,15 +1184,17 @@ class SoftZCanvas:
             m = hit & (t_hit < zb)
             if not m.any():
                 return
-            zb[m] = t_hit[m]
-            self.px[sl][m] = p_hit[0][m]
-            self.py[sl][m] = p_hit[1][m]
-            self.pz[sl][m] = p_hit[2][m]
-            self.nx[sl][m] = n_hit[0][m]
-            self.ny[sl][m] = n_hit[1][m]
-            self.nz[sl][m] = n_hit[2][m]
-            self.col[sl][m] = col
-            self.spec[sl][m] = spec
+            # np.copyto(..., where=) 一次遍历完成写入；等价的 arr[m] = src[m] 要先物化
+            # 索引再 gather+scatter，在这类小切片上每次多出 ~1us，每帧上千次
+            np.copyto(zb, t_hit, where=m)
+            np.copyto(self.px[sl], p_hit[0], where=m)
+            np.copyto(self.py[sl], p_hit[1], where=m)
+            np.copyto(self.pz[sl], p_hit[2], where=m)
+            np.copyto(self.nx[sl], n_hit[0], where=m)
+            np.copyto(self.ny[sl], n_hit[1], where=m)
+            np.copyto(self.nz[sl], n_hit[2], where=m)
+            np.copyto(self.col[sl], np.array(col, np.float32), where=m[..., None])
+            np.copyto(self.spec[sl], spec, where=m)
             self.mat[sl][m] = mat
             return
 
@@ -1143,7 +1202,7 @@ class SoftZCanvas:
         if not m.any():
             return
         empty = zb > 1e8
-        h = np.where(empty, 1.0, np.clip(0.5 + 0.5 * (zb - t_hit) / blend, 0.0, 1.0)).astype(np.float32)
+        h = np.where(empty, 1.0, np.clip(0.5 + 0.5 * (zb - t_hit) / blend, 0.0, 1.0)).astype(np.float32, copy=False)
         z_new = np.where(empty, t_hit, np.minimum(zb, t_hit) - blend * h * (1.0 - h) * 0.26)
 
         zb[m] = z_new[m]
@@ -1201,14 +1260,14 @@ class SoftZCanvas:
         hit = disc > 0.0
         if not hit.any():
             return
-        t_hit = np.where(hit, (-b - np.sqrt(np.maximum(disc, 0.0))) / a, 1e9).astype(np.float32)
+        t_hit = np.where(hit, (-b - np.sqrt(np.maximum(disc, 0.0))) / a, 1e9).astype(np.float32, copy=False)
         hit &= (t_hit > 0.0)
         if not hit.any():
             return
 
-        px = (self.ro_l.x + rdx * t_hit).astype(np.float32)
-        py = (self.ro_l.y + rdy * t_hit).astype(np.float32)
-        pz = (self.ro_l.z + rdz * t_hit).astype(np.float32)
+        px = (self.ro_l.x + rdx * t_hit).astype(np.float32, copy=False)
+        py = (self.ro_l.y + rdy * t_hit).astype(np.float32, copy=False)
+        pz = (self.ro_l.z + rdz * t_hit).astype(np.float32, copy=False)
 
         nx_e = (ox + dx * t_hit) / rx
         ny_e = (oy + dy * t_hit) / ry
@@ -1221,9 +1280,9 @@ class SoftZCanvas:
             ny = nx_e * e0[1] + ny_e * e1[1] + nz_e * e2[1]
             nz = nx_e * e0[2] + ny_e * e1[2] + nz_e * e2[2]
         inv_n = 1.0 / np.maximum(np.sqrt(nx * nx + ny * ny + nz * nz), 1e-6)
-        nx = (nx * inv_n).astype(np.float32)
-        ny = (ny * inv_n).astype(np.float32)
-        nz = (nz * inv_n).astype(np.float32)
+        nx = (nx * inv_n).astype(np.float32, copy=False)
+        ny = (ny * inv_n).astype(np.float32, copy=False)
+        nz = (nz * inv_n).astype(np.float32, copy=False)
 
         self._blend_hit(sl, hit, t_hit, (px, py, pz), (nx, ny, nz),
                         col, spec, mat, blend, ao_crease)
@@ -1267,7 +1326,7 @@ class SoftZCanvas:
         cA = oax * oax + oay * oay + oaz * oaz - r0 * r0
         dA = bA * bA - cA
         hitA = dA > 0.0
-        tA = np.where(hitA, -bA - np.sqrt(np.maximum(dA, 0.0)), 1e9).astype(np.float32)
+        tA = np.where(hitA, -bA - np.sqrt(np.maximum(dA, 0.0)), 1e9).astype(np.float32, copy=False)
         hitA &= (tA > 0.0)
 
         # 端盖球 B
@@ -1275,7 +1334,7 @@ class SoftZCanvas:
         cB = obx * obx + oby * oby + obz * obz - r1 * r1
         dB = bB * bB - cB
         hitB = dB > 0.0
-        tB = np.where(hitB, -bB - np.sqrt(np.maximum(dB, 0.0)), 1e9).astype(np.float32)
+        tB = np.where(hitB, -bB - np.sqrt(np.maximum(dB, 0.0)), 1e9).astype(np.float32, copy=False)
         hitB &= (tB > 0.0)
 
         # 切圆锥体 / 等半径圆柱快速分支
@@ -1289,7 +1348,7 @@ class SoftZCanvas:
             Cq = l2 * oa_oa - ba_oa * ba_oa - r0 * r0 * l2
             Dq = Bq * Bq - Aq * Cq
             hitC = (Dq > 0.0) & (Aq > 1e-8)
-            tC = np.where(hitC, (-Bq - np.sqrt(np.maximum(Dq, 0.0))) / np.where(hitC, Aq, 1.0), 1e9).astype(np.float32)
+            tC = np.where(hitC, (-Bq - np.sqrt(np.maximum(Dq, 0.0))) / np.where(hitC, Aq, 1.0), 1e9).astype(np.float32, copy=False)
             yC = ba_oa + tC * ba_rd
             hitC &= (tC > 0.0) & (yC >= 0.0) & (yC <= l2)
         else:
@@ -1305,7 +1364,7 @@ class SoftZCanvas:
             Cq = a2 * (l2 * oa_oa - ba_oa * ba_oa) - r_term * r_term
             Dq = Bq * Bq - Aq * Cq
             hitC = (Dq > 0.0) & (Aq > 1e-8)
-            tC = np.where(hitC, (-Bq - np.sqrt(np.maximum(Dq, 0.0))) / np.where(hitC, Aq, 1.0), 1e9).astype(np.float32)
+            tC = np.where(hitC, (-Bq - np.sqrt(np.maximum(Dq, 0.0))) / np.where(hitC, Aq, 1.0), 1e9).astype(np.float32, copy=False)
             yC = ba_oa + tC * ba_rd
             hitC &= (tC > 0.0) & (yC >= r0 * rr) & (yC <= l2 + r1 * rr)
 
@@ -1317,9 +1376,9 @@ class SoftZCanvas:
         if not hit.any():
             return
 
-        px = (self.ro_l.x + rdx * t_hit).astype(np.float32)
-        py = (self.ro_l.y + rdy * t_hit).astype(np.float32)
-        pz = (self.ro_l.z + rdz * t_hit).astype(np.float32)
+        px = (self.ro_l.x + rdx * t_hit).astype(np.float32, copy=False)
+        py = (self.ro_l.y + rdy * t_hit).astype(np.float32, copy=False)
+        pz = (self.ro_l.z + rdz * t_hit).astype(np.float32, copy=False)
 
         winC = hitC & (t_hit == tC)
         winB = (~winC) & hitB & (t_hit == tB)
@@ -1349,9 +1408,9 @@ class SoftZCanvas:
             nz = np.where(winC, gnz, nz)
 
         inv_n = 1.0 / np.maximum(np.sqrt(nx * nx + ny * ny + nz * nz), 1e-6)
-        nx = (nx * inv_n).astype(np.float32)
-        ny = (ny * inv_n).astype(np.float32)
-        nz = (nz * inv_n).astype(np.float32)
+        nx = (nx * inv_n).astype(np.float32, copy=False)
+        ny = (ny * inv_n).astype(np.float32, copy=False)
+        nz = (nz * inv_n).astype(np.float32, copy=False)
 
         self._blend_hit(sl, hit, t_hit, (px, py, pz), (nx, ny, nz),
                         col, spec, mat, blend, ao_crease)
@@ -1376,21 +1435,23 @@ class SoftZCanvas:
         hit = self.zbuf < 1e8
 
         if hit.any():
-            p_hit = np.stack((self.px[hit], self.py[hit], self.pz[hit]), axis=1)
-            n_hit = np.stack((self.nx[hit], self.ny[hit], self.nz[hit]), axis=1)
-            n_hit /= np.maximum(np.linalg.norm(n_hit, axis=1, keepdims=True), 1e-6)
-            col_hit = self.col[hit].copy()
-            spec_hit = self.spec[hit].copy()
-            ao_hit = self.ao[hit].copy()
+            # 一次布尔 gather 取回全部命中像素的 (n, 11) G-Buffer 行，再按列切片
+            g_hit = self.g[hit]
+            p_hit = g_hit[:, 0:3]
+            n_hit = g_hit[:, 3:6]
+            col_hit = g_hit[:, 6:9]
+            spec_hit = g_hit[:, 9]
+            ao_hit = g_hit[:, 10]
             mat_hit = self.mat[hit]
+            n_hit /= np.maximum(_norm3(n_hit), 1e-6)[:, None]
 
             if shade_fn is not None:
                 shade_fn(p_hit, n_hit, mat_hit, col_hit, spec_hit, ao_hit)
-                n_hit /= np.maximum(np.linalg.norm(n_hit, axis=1, keepdims=True), 1e-6)
+                n_hit /= np.maximum(_norm3(n_hit), 1e-6)[:, None]
 
             sun = np.array(self.sun_l, np.float32)
             up = np.array(self.up_l, np.float32)
-            vdir = -np.stack((self.rdx[hit], self.rdy[hit], self.rdz[hit]), axis=1)
+            vdir = -self.rdir[hit]
 
             hemi = np.clip(0.5 + 0.5 * (n_hit @ up), 0.0, 1.0)
             amb = (np.array(_GROUND_AMBIENT, np.float32) * (1.0 - hemi[:, None])
@@ -1399,23 +1460,25 @@ class SoftZCanvas:
             ndotl_raw = n_hit @ sun
             ndotl = np.clip((ndotl_raw + 0.25) / 1.25, 0.0, 1.0)
             # 柔和次表面散射(皮肤/翅基微透暖光)
-            wrap = np.clip(1.0 - np.abs(ndotl_raw - 0.1), 0.0, 1.0) ** 2.0 * sss
+            wrap_d = np.clip(1.0 - np.abs(ndotl_raw - 0.1), 0.0, 1.0)
+            wrap = wrap_d * wrap_d * sss
             sun_c = np.array(_SUN_COLOR, np.float32) / 255.0
 
             lit_rgb = col_hit * (amb * 0.42 + sun_c * (0.44 + 0.66 * ndotl)[:, None]) * ao_hit[:, None]
             lit_rgb += col_hit * np.array((1.05, 0.90, 0.62), np.float32) * wrap[:, None]
 
             # 双叶高光: 柔光绸缎层 + 湿润清漆层
+            # （指数取整到最近整数：高光瓣宽差异 <0.5/255，却省掉逐元素 pow()）
             hvec = sun[None, :] + vdir
-            hvec /= np.maximum(np.linalg.norm(hvec, axis=1, keepdims=True), 1e-6)
+            hvec /= np.maximum(_norm3(hvec), 1e-6)[:, None]
             ndoth = np.clip(np.sum(n_hit * hvec, axis=1), 0.0, 1.0)
-            sp_broad = (ndoth ** max(4.0, shininess * 0.38)) * (spec_hit * 0.48)
-            sp_sharp = (ndoth ** (shininess * 2.4)) * (spec_hit * 0.95)
+            sp_broad = _ipow(ndoth, round(max(4.0, shininess * 0.38))) * (spec_hit * 0.48)
+            sp_sharp = _ipow(ndoth, round(shininess * 2.4)) * (spec_hit * 0.95)
             lit_rgb += np.array(_SUN_COLOR, np.float32) * (sp_broad + sp_sharp)[:, None]
 
             # 菲涅尔轮廓天光
             ndotv = np.clip(np.sum(n_hit * vdir, axis=1), 0.0, 1.0)
-            fres = ((1.0 - ndotv) ** 2.8) * rim
+            fres = _ipow(1.0 - ndotv, 3) * rim
             lit_rgb += np.array(_SKY_AMBIENT, np.float32) * fres[:, None]
 
             rgba_hit = np.empty((p_hit.shape[0], 4), np.uint8)
@@ -1461,11 +1524,13 @@ class SoftZCanvas:
                             else:
                                 pygame.draw.line(psurf, (*lcol, 255), pa, pb, lw)
 
-                arr_a = pygame.surfarray.array_alpha(psurf).T
+                # 一次 tobytes 同时取回 alpha 与 RGB（surfarray 要各拷一遍，是 finish 的大头）
+                arr = np.frombuffer(pygame.image.tobytes(psurf, "RGBA"), np.uint8).reshape(rh, rw, 4)
+                arr_a = arr[..., 3]
                 pmask = arr_a > 12
                 if not pmask.any():
                     continue
-                arr_rgb = pygame.surfarray.array3d(psurf).swapaxes(0, 1)
+                arr_rgb = arr[..., :3]
 
                 # 计算面片平面与每条像素射线的交点深度 t_poly
                 p0 = V3(pts_l[0])
@@ -1490,9 +1555,9 @@ class SoftZCanvas:
                     continue
                 ys, xs = np.nonzero(pmask)
                 ys, xs = ys[vis], xs[vis]
-                src_rgb = arr_rgb[ys, xs].astype(np.float32)
-                src_a = (arr_a[ys, xs].astype(np.float32) / 255.0) * (al / 255.0)
-                dst = rgba[ys, xs].astype(np.float32)
+                src_rgb = arr_rgb[ys, xs].astype(np.float32, copy=False)
+                src_a = (arr_a[ys, xs].astype(np.float32, copy=False) / 255.0) * (al / 255.0)
+                dst = rgba[ys, xs].astype(np.float32, copy=False)
                 dst_a = dst[:, 3] / 255.0
                 out_a = src_a + dst_a * (1.0 - src_a)
                 safe_a = np.maximum(out_a, 1e-5)
@@ -1526,6 +1591,13 @@ class SoftZCanvas:
         img = pygame.image.frombuffer(rgba.tobytes(), (rw, rh), "RGBA")
         if (rw, rh) != (bw, bh):
             img = pygame.transform.smoothscale(img, (bw, bh))
+        # frombuffer 得到的是 RGBA 字节序表面，与显示格式不一致时贴回屏幕会退化为
+        # 逐像素慢速混合（实测慢 6~15 倍）；转成显示格式后走 SIMD 路径
+        if pygame.display.get_init():
+            try:
+                img = img.convert_alpha()
+            except pygame.error:          # 没有可用窗口格式时（极少数无头场景）保持原样
+                pass
         painter.add(self.center_depth - bias,
                     lambda s, img=img, x0=x0, y0=y0: s.blit(img, (x0, y0)),
                     layer)

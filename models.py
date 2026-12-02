@@ -17,7 +17,7 @@ import math
 import numpy as np
 import pygame
 
-from render3d import SoftZCanvas, V3, clamp, mix, soft_shadow
+from render3d import SoftZCanvas, V3, clamp, mix, soft_shadow, view_scale
 
 # ------------------------------------------------------------------ 通用坐标系
 
@@ -349,7 +349,8 @@ def draw_frog(painter, cam, frog, t, pads):
                          max_res=135, ss_small=1.0)
     if not canvas.active:
         return
-    lod_close = max(canvas.box[2], canvas.box[3]) >= 120
+    # 以设计分辨率像素衡量“近”：高像素密度视口下阈值同比放大，出细节的距离与 1280x800 一致
+    lod_close = max(canvas.box[2], canvas.box[3]) >= 120 * view_scale(cam)
 
     # ---- 1. 躯干 + 骶骨拱起 + 平顺收拢的骨盆尾端 + 肩胸 ----
     canvas.add_ellipsoid((-1.0, 0.0, 9.5), (20.5, 16.0 * breathe, 8.0),
@@ -628,7 +629,7 @@ def draw_fly(painter, cam, fly, t, pads):
                          max_res=185, ss_small=1.0)
     if not canvas.active:
         return
-    lod_close = max(canvas.box[2], canvas.box[3]) >= 80
+    lod_close = max(canvas.box[2], canvas.box[3]) >= 80 * view_scale(cam)
 
     # ---- 1. 胸部 + 小盾片 + 分节腹部 + 头壳 ----
     canvas.add_ellipsoid((1.65, 0.0, 1.90), (2.70, 2.38, 1.75),

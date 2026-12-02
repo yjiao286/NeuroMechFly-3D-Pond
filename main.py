@@ -7,8 +7,12 @@
 所有落地生物都对荷叶高度有感知（脚踩在叶面上而不是陷进去），
 配合逐深度排序与显式层间偏置防穿模。
 
-操作：方向键/WASD 游动 · 空格 跳跃 · F/点击 吐舌 ·
-      B 神经面板 · M 静音 · F11 全屏 · Esc 退出
+操作：方向键/WASD 游动 · 空格 蓄力跳跃 · F/点击 吐舌 ·
+      B 大脑监测 · C 切换视角 · T 自动托管 · R 视角复位 ·
+      K 画质档位 · M 音效开关 · P 暂停 · H 提示 · F11 全屏 · Esc 退出
+
+画面按窗口的原生像素渲染（Retina / 4K 屏上即 2x 像素，HUD 文字逐像素清晰）；
+3D 场景可用 K 键在 原生 / 均衡 / 流畅 三档间切换，以分辨率换帧率。
 """
 
 from __future__ import annotations
@@ -24,11 +28,18 @@ import models
 import scenery
 from fly_brain import FlyBrain
 from render3d import (Camera3D, Painter, SubCamera, V3, add_light, clamp,
-                      limb, segment, sphere)
+                      limb, segment, sphere, view_scale)
 from sounds import SoundKit
 
-W, H = 1280, 800
+W, H = 1280, 800                          # 设计分辨率：HUD 布局与所有像素常量按它书写
+TITLE = "果蝇池塘 3D · 空格跳跃 / F 吐舌"
+FOCAL = 1050.0                            # 设计分辨率下的镜头焦距（实际 = FOCAL × 视口高 / H）
+WIN_SIZE = (1280, 800)                    # 窗口初始大小（单位：点；Retina 屏上 1 点 = 2 像素）
+WIN_MIN = (800, 500)                      # 窗口最小大小（点）
 FPS = 60
+# 画质档位：世界层相对窗口原生像素的渲染比例。HUD 始终以原生像素绘制（文字永远清晰），
+# 只有 3D 场景按该比例降采样后再平滑放大，用来在纯软件渲染下换取帧率。
+QUALITY_PRESETS = (("原生", 1.0), ("均衡", 0.75), ("流畅", 0.5))
 MARGIN_X, MARGIN_Y = 545, 285          # 蛙与虫的水面活动半幅
 EAT_RADIUS = 60                        # 跳跃落点压杀半径
 TONGUE_RANGE = 200                     # 舌头射程
@@ -582,15 +593,34 @@ class BrainFly(FlyBase):
 
 # ---------------------------------------------------------------- 游戏
 class Game:
-    def __init__(self, headless=False):
+    def __init__(self, headless=False, res_scale=1.0):
         self.headless = headless
         self.autopilot = headless
-        self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
-        pygame.display.set_caption("果蝇池塘 3D · 空格跳跃 / F 吐舌")
-        self.font_big = load_cjk_font(30, bold=True)
-        self.font = load_cjk_font(19)
-        self.font_small = load_cjk_font(14)
-        self.cam = Camera3D((-900, -880, 640), (80, 100, 0), focal=1050)
+        # 画质档位：世界层相对窗口原生像素的渲染比例（1.0 = 逐像素原生渲染）
+        self.res_scale = clamp(float(res_scale), 0.25, 1.0)
+        if headless:
+            self.win = None
+            self.screen = pygame.display.set_mode((W, H))
+        else:
+            if not hasattr(getattr(pygame, "Window", None), "get_surface"):
+                raise SystemExit("需要 pygame-ce >= 2.5.2（pygame.Window.get_surface）："
+                                 f"当前 {pygame.version.ver}，请执行 pip install -U pygame-ce")
+            # allow_high_dpi：在 Retina / 4K 这类 2x 屏上直接拿到窗口的原生像素表面
+            # （1280x800 点的窗口 → 2560x1600 像素），不再由 SCALED 把 1280x800 模糊放大。
+            self.win = pygame.Window(TITLE, WIN_SIZE, resizable=True, allow_high_dpi=True)
+            self.win.minimum_size = WIN_MIN
+            self.screen = self.win.get_surface()
+        self._fonts = {}
+        self._texts = {}
+        self._glass_cache = {}
+        self.ui = 1.0            # HUD 缩放：设计分辨率像素 → 屏幕像素
+        self.wk = 1.0            # 世界层相对设计分辨率的倍率（LOD / 采样步长按它换算）
+        self.world = self.screen  # 3D 场景的绘制目标；画质 < 原生 时是降采样离屏面
+        self._view_state = None
+        self._ms_screen = (1.0, 1.0)
+        self._ms_world = (1.0, 1.0)
+        self._ms_cam = (1.0, 1.0)
+        self.cam = Camera3D((-900, -880, 640), (80, 100, 0), focal=FOCAL)
         self.cam_target = V3(80, 100, 0)          # 注视点(左键拖动平移)
         self.cam_yaw = math.radians(225)          # 机位方位角(右键左右拖动旋转)
         self.cam_elev = math.radians(25)          # 仰角(右键上下拖动调整)
@@ -638,6 +668,7 @@ class Game:
         self.show_hints = True
         self._ui_buttons = []
         self._mouse_pos = (0, 0)
+        self._sync_viewport()
 
     def _initial_flies(self):
         flies = []
@@ -833,7 +864,7 @@ class Game:
         self.shake = max(self.shake, 0.18)
         self.sounds.crunch_()
         self.ripples.add(f.pos, 0.7)
-        tag = "智捕神经元!" if is_brain else label
+        tag = "捕获脉冲脑蝇!" if is_brain else label
         cx_txt = f" ×{self.combo}" if self.combo >= 2 else ""
         self.popups.append({
             "pos": V3(f.pos.x, f.pos.y, f.z + 10),
@@ -894,6 +925,121 @@ class Game:
             self._reset_camera()
         elif act == "resume":
             self.paused = False
+        elif act == "quality":
+            self.cycle_quality()
+
+    # ---------- 视口与文字 ----------
+    def _sync_viewport(self):
+        """让相机、字体与布局比例跟上窗口当前的像素尺寸。
+
+        窗口缩放 / 全屏 / 画质切换都会调用它。HUD 直接画在原生像素的 self.screen 上；
+        3D 场景画在 self.world 上——画质为"原生"时两者是同一表面，否则按 res_scale
+        降采样，每帧结束再平滑放大贴回屏幕。每帧都会调用，尺寸没变时立即返回。
+        """
+        sw, sh = self.screen.get_size()
+        ww = max(2, int(round(sw * self.res_scale)))
+        wh = max(2, int(round(sh * self.res_scale)))
+        pw, ph = self.win.size if self.win is not None else (sw, sh)
+        state = (sw, sh, ww, wh, pw, ph)
+        if state == self._view_state:
+            return
+        self._view_state = state
+        self.world = (self.screen if (ww, wh) == (sw, sh)
+                      else pygame.Surface((ww, wh)).convert())
+        self.cam.set_viewport(ww, wh, FOCAL * wh / H)
+        # HUD 取"较紧的一边"缩放，保证任何窗口比例下按钮栏/面板都不会超出屏幕
+        self.ui = min(sw / W, sh / H)
+        self.wk = wh / H
+        # 鼠标事件单位是"点"，要换算成像素
+        self._ms_screen = (sw / max(1, pw), sh / max(1, ph))
+        self._ms_world = (ww / max(1, pw), wh / max(1, ph))
+        # 相机操控的位移量按"设计分辨率像素"计：无论屏幕像素密度多少，
+        # 鼠标拖动同样一段物理距离，旋转/平移的幅度都与 1280x800 时相同
+        self._ms_cam = (self._ms_world[0] / self.wk, self._ms_world[1] / self.wk)
+        self._fonts.clear()
+        self._texts.clear()
+        self._glass_cache.clear()
+        self._bank_key = None                     # 水面缓存按 cam.w/h 自动失效
+
+    def u(self, v):
+        """设计分辨率像素 → HUD（屏幕原生）像素。"""
+        return int(round(v * self.ui))
+
+    def uw(self, v):
+        """设计分辨率像素 → 世界层像素。"""
+        return int(round(v * self.wk))
+
+    @property
+    def font_big(self):
+        return self._font("big")
+
+    @property
+    def font(self):
+        return self._font("mid")
+
+    @property
+    def font_small(self):
+        return self._font("small")
+
+    def wfont(self, kind="small"):
+        """画在世界层上的文字用字体：按世界层比例取，放大回屏幕后大小与 HUD 一致。"""
+        return self._font(kind, self.ui * self.res_scale)
+
+    def _font(self, kind, scale=None):
+        base = {"big": (30, True), "mid": (19, False), "small": (14, False)}[kind]
+        size = max(8, int(round(base[0] * (self.ui if scale is None else scale))))
+        key = (kind, size)
+        f = self._fonts.get(key)
+        if f is None:
+            f = self._fonts[key] = load_cjk_font(size, bold=base[1])
+        return f
+
+    def text(self, s, color, kind="small"):
+        """HUD 文字光栅化并缓存：绝大多数字符串帧间不变，不必每帧重新渲染。"""
+        f = self._font(kind)
+        key = (kind, f.get_height(), s, color)
+        img = self._texts.get(key)
+        if img is None:
+            if len(self._texts) > 400:
+                self._texts.clear()
+            img = self._texts[key] = f.render(s, True, color)
+        return img
+
+    def quality_name(self):
+        for name, s in QUALITY_PRESETS:
+            if abs(s - self.res_scale) < 1e-6:
+                return name
+        return f"{self.res_scale:g}x"
+
+    def set_quality(self, res_scale):
+        if abs(res_scale - self.res_scale) > 1e-6:
+            self.res_scale = clamp(float(res_scale), 0.25, 1.0)
+            self._sync_viewport()
+
+    def cycle_quality(self):
+        scales = [s for _, s in QUALITY_PRESETS]
+        i = (max((j for j, s in enumerate(scales) if abs(s - self.res_scale) < 1e-6), default=-1) + 1) % len(scales)
+        self.set_quality(scales[i])
+
+    def _apply_display(self):
+        """窗口模式与全屏之间切换（全屏时窗口表面即显示器原生像素）。"""
+        if self.win is None:
+            return
+        if self.fullscreen:
+            self.win.set_fullscreen(True)
+        else:
+            self.win.set_windowed()
+        self._sync_viewport()
+
+    def _screen_pos(self, pos):
+        """鼠标事件的"点"坐标 → 屏幕像素（HUD 命中测试用）。"""
+        sx, sy = self._ms_screen
+        return (pos[0] * sx, pos[1] * sy)
+
+    def _cam_pos(self, pos):
+        """鼠标事件的"点"坐标 → 设计分辨率像素（拖动平移 / 旋转的位移量用）。"""
+        sx, sy = self._ms_cam
+        return (pos[0] * sx, pos[1] * sy)
 
     # ---------- 输入 ----------
     def handle_event(self, e):
@@ -912,7 +1058,7 @@ class Game:
                 self.show_brain = not self.show_brain
             elif e.key == pygame.K_c:
                 self._run_ui_action("cam")
-            elif e.key == pygame.K_a:
+            elif e.key == pygame.K_t:
                 self.autopilot = not self.autopilot
             elif e.key == pygame.K_r:
                 self._reset_camera()
@@ -922,6 +1068,8 @@ class Game:
                 self.show_hints = not self.show_hints
             elif e.key == pygame.K_m:
                 self.sounds.toggle_mute()
+            elif e.key == pygame.K_k:
+                self.cycle_quality()
             elif e.key == pygame.K_F11:
                 self.fullscreen = not self.fullscreen
                 self._apply_display()
@@ -936,17 +1084,17 @@ class Game:
                 self._pending_jump = clamp(self.jump_charge, 0.0, 1.0)
                 self.jump_charge = 0.0
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-            self._mouse_pos = e.pos
+            self._mouse_pos = self._screen_pos(e.pos)
             for rect, act in self._ui_buttons:
-                if rect.collidepoint(e.pos):
+                if rect.collidepoint(self._mouse_pos):
                     self._run_ui_action(act)
                     return tongue_cmd, quit_req
             self._panning = True
-            self._down = [e.pos[0], e.pos[1], 0]
+            self._down = [*self._cam_pos(e.pos), 0]
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 3:
             self._rotating = True
         elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-            self._mouse_pos = e.pos
+            self._mouse_pos = self._screen_pos(e.pos)
             if self._panning and self._down and self._down[2] < 6 and not self.paused:
                 tongue_cmd = True
             self._panning = False
@@ -954,16 +1102,18 @@ class Game:
         elif e.type == pygame.MOUSEBUTTONUP and e.button == 3:
             self._rotating = False
         elif e.type == pygame.MOUSEMOTION:
-            self._mouse_pos = e.pos
+            self._mouse_pos = self._screen_pos(e.pos)
             if self._rotating:
-                self.cam_yaw += e.rel[0] * 0.005
-                self.cam_elev = clamp(self.cam_elev + e.rel[1] * 0.004,
+                rx, ry = self._cam_pos(e.rel)
+                self.cam_yaw += rx * 0.005
+                self.cam_elev = clamp(self.cam_elev + ry * 0.004,
                                       math.radians(18), math.radians(62))
             elif self._panning and self._down:
                 if self.cam_mode != "free":
                     self.cam_mode = "free"
-                rel = (e.pos[0] - self._down[0], e.pos[1] - self._down[1])
-                self._down[0], self._down[1] = e.pos[0], e.pos[1]
+                wp = self._cam_pos(e.pos)
+                rel = (wp[0] - self._down[0], wp[1] - self._down[1])
+                self._down[0], self._down[1] = wp
                 self._down[2] += abs(rel[0]) + abs(rel[1])
                 s = self.dist / 900.0
                 fx, fy = -math.cos(self.cam_yaw), -math.sin(self.cam_yaw)
@@ -978,12 +1128,17 @@ class Game:
 
     # ---------- 绘制 ----------
     def _glass_rect(self, surf, rect, fill=(10, 30, 26, 184),
-                    border=(148, 212, 184, 96), radius=12):
-        panel = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
-        pygame.draw.rect(panel, fill, (0, 0, rect.w, rect.h), border_radius=radius)
-        pygame.draw.rect(panel, border, (0, 0, rect.w, rect.h), 1, border_radius=radius)
-        # 顶部淡淡柔光高光边
-        pygame.draw.line(panel, (220, 248, 236, 46), (radius, 1), (rect.w - radius, 1), 1)
+                    border=(148, 212, 184, 96), radius=12, lw=1):
+        key = (rect.w, rect.h, fill, border, radius, lw)
+        panel = self._glass_cache.get(key)
+        if panel is None:
+            if len(self._glass_cache) > 64:      # 悬停/激活态组合有限，超出即整体换新
+                self._glass_cache.clear()
+            panel = self._glass_cache[key] = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+            pygame.draw.rect(panel, fill, (0, 0, rect.w, rect.h), border_radius=radius)
+            pygame.draw.rect(panel, border, (0, 0, rect.w, rect.h), lw, border_radius=radius)
+            # 顶部淡淡柔光高光边
+            pygame.draw.line(panel, (220, 248, 236, 46), (radius, lw), (rect.w - radius, lw), lw)
         surf.blit(panel, rect.topleft)
 
     def _draw_jump_arc(self, surf, cam):
@@ -1004,7 +1159,7 @@ class Game:
             pz = jh * 4.0 * f * (1.0 - f) + 3.0
             sp = cam.project(V3(px, py, pz))
             if sp:
-                rr = max(2, int(cam.screen_radius(2.6, sp[2])))
+                rr = max(self.uw(2), int(cam.screen_radius(2.6, sp[2])))
                 pygame.draw.circle(surf, (236, 250, 224), (int(sp[0]), int(sp[1])), rr)
 
         # 落点预判圈
@@ -1016,10 +1171,10 @@ class Game:
             if sp:
                 ring.append((int(sp[0]), int(sp[1])))
         if len(ring) >= 3:
-            pygame.draw.lines(surf, (255, 224, 110), True, ring, 2)
+            pygame.draw.lines(surf, (255, 224, 110), True, ring, self.uw(2))
         sp_c = cam.project(V3(lx, ly, gz + 0.8))
         if sp_c:
-            pygame.draw.circle(surf, (255, 232, 138), (int(sp_c[0]), int(sp_c[1])), 4)
+            pygame.draw.circle(surf, (255, 232, 138), (int(sp_c[0]), int(sp_c[1])), self.uw(4))
 
     def _draw_aim_reticle(self, surf, cam):
         """精致分段瞄准环：舌头就绪呈亮金珊瑚色，冷却中呈柔白半透明。"""
@@ -1027,22 +1182,25 @@ class Game:
         if not sp:
             return
         cx, cy = int(sp[0]), int(sp[1])
-        r = int(clamp(cam.focal * 13 / sp[2], 16, 78) * (1.0 + 0.06 * math.sin(self.t * 8.0)))
+        k = self.wk
+        r = int(clamp(cam.focal * 13 / sp[2], 16 * k, 78 * k) * (1.0 + 0.06 * math.sin(self.t * 8.0)))
         ready = self.frog.cooldown <= 0.0
         col = (255, 212, 92, 230) if ready else (220, 236, 228, 130)
-        ov = pygame.Surface((r * 2 + 12, r * 2 + 12), pygame.SRCALPHA)
-        oc = r + 6
+        pad = self.uw(6)
+        ov = pygame.Surface((r * 2 + pad * 2, r * 2 + pad * 2), pygame.SRCALPHA)
+        oc = r + pad
         rot = self.t * 1.8
         for k in range(4):
             a0 = rot + k * math.pi * 0.5 + 0.20
             a1 = rot + (k + 1) * math.pi * 0.5 - 0.20
             pts = [(oc + math.cos(a0 + (a1 - a0) * j / 6) * r,
                     oc + math.sin(a0 + (a1 - a0) * j / 6) * r) for j in range(7)]
-            pygame.draw.lines(ov, col, False, pts, 3 if ready else 2)
+            pygame.draw.lines(ov, col, False, pts, self.uw(3 if ready else 2))
         surf.blit(ov, (cx - oc, cy - oc))
 
     def draw(self):
-        surf = self.screen
+        self._sync_viewport()                 # 窗口可能刚被缩放 / 切了全屏
+        surf = self.world
         ce, se = math.cos(self.cam_elev), math.sin(self.cam_elev)
         ca, sa = math.cos(self.cam_yaw), math.sin(self.cam_yaw)
         eye = self.cam_target + V3(self.dist * ce * ca, self.dist * ce * sa, self.dist * se)
@@ -1092,40 +1250,59 @@ class Game:
             sp = cam.project(p["pos"])
             if sp:
                 alpha = max(0, min(255, int(p["life"] * 240)))
-                sh = self.font.render(p["text"], True, (10, 24, 18))
+                wf = self.wfont("mid")
+                sh = wf.render(p["text"], True, (10, 24, 18))
                 sh.set_alpha(alpha)
-                label = self.font.render(p["text"], True, p.get("color", (255, 236, 180)))
+                label = wf.render(p["text"], True, p.get("color", (255, 236, 180)))
                 label.set_alpha(alpha)
                 r_txt = label.get_rect(midbottom=(int(sp[0]), int(sp[1])))
-                surf.blit(sh, (r_txt.x + 1, r_txt.y + 1))
+                o = self.uw(1)
+                surf.blit(sh, (r_txt.x + o, r_txt.y + o))
                 surf.blit(label, r_txt)
+        if surf is not self.screen:
+            # 画质低于“原生”：世界层平滑放大贴回屏幕（HUD 不经过这一步，始终清晰）。
+            # 窗口表面带 alpha 通道并按 alpha 呈现，而混合贴图不会维护目标 alpha，
+            # 所以贴回后把整屏 alpha 钉成不透明，否则会显示成黑色。
+            self.screen.blit(pygame.transform.smoothscale(surf, self.screen.get_size()), (0, 0))
+            self.screen.fill((0, 0, 0, 255), special_flags=pygame.BLEND_RGBA_MAX)
         self._draw_hud()
 
     def _paint_bank_base(self, painter, cam):
-        """岸上静态布景（地形/卵石/汀步石/苔岩/灌木）双倍抗锯齿缓存。"""
+        """岸上静态布景（地形/卵石/汀步石/苔岩/灌木）抗锯齿缓存。
+
+        镜头运动中每帧按视口原生分辨率重画；静止 5 帧后再以 ss_still 超采样重画一次，
+        地形与草木的边缘重新变得平滑（高像素密度屏上超采样率自动降低，见下）。
+        """
+        # 静止后的超采样率：设计分辨率下 2x；视口更大时逐级降到 1x，
+        # 总采样数封顶在约一千万像素（一次性的重画停顿不会随屏幕大小失控）
+        ss_still = 2.0
+        while ss_still > 1.0 and cam.w * ss_still * cam.h * ss_still > 1.0e7:
+            ss_still -= 0.25
+        ss_move = 1.0
         key = (round(self.cam_yaw, 4), round(self.cam_elev, 4), round(self.dist, 2),
                round(self.cam_target.x, 1), round(self.cam_target.y, 1),
-               self.shake > 0)
+               self.shake > 0, cam.w, cam.h)
         if self._bank_key != key:
-            self._bank_key, self._bank_ss, self._bank_still = key, 1, 0
-            self._bank_surf = self._render_bank(cam, 1)
+            self._bank_key, self._bank_ss, self._bank_still = key, ss_move, 0
+            self._bank_surf = self._render_bank(cam, ss_move)
         else:
             self._bank_still += 1
-            if self._bank_ss < 2 and self._bank_still > 5:
-                self._bank_ss = 2
-                self._bank_surf = self._render_bank(cam, 2)
+            if self._bank_ss < ss_still and self._bank_still > 5:
+                self._bank_ss = ss_still
+                self._bank_surf = self._render_bank(cam, ss_still)
         img = self._bank_surf
         painter.add(1e6, lambda s, img=img: s.blit(img, (0, 0)), Painter.BANK)
 
     def _render_bank(self, cam, ss):
-        cache = pygame.Surface((W * ss, H * ss), pygame.SRCALPHA)
+        rw, rh = max(2, int(round(cam.w * ss))), max(2, int(round(cam.h * ss)))
+        cache = pygame.Surface((rw, rh), pygame.SRCALPHA)
         sub = Painter()
-        scam = SubCamera(cam, 0, 0, ss)
+        scam = SubCamera(cam, 0, 0, rw / cam.w)
         scenery.draw_beach_base(sub, scam)
         scenery.draw_bank_base(sub, scam, self.bank_props)
         sub.flush(cache)
-        if ss > 1:
-            cache = pygame.transform.smoothscale(cache, (W, H))
+        if (rw, rh) != (cam.w, cam.h):
+            cache = pygame.transform.smoothscale(cache, (cam.w, cam.h))
         return cache
 
     def _draw_brackets(self, surf, bf):
@@ -1135,122 +1312,132 @@ class Game:
         if sp is None:
             return
         sx, sy, depth = sp
-        r = clamp(self.cam.focal * 21 * models.FLY_SCALE / depth, 24, 200) \
+        k = self.wk
+        r = clamp(self.cam.focal * 21 * models.FLY_SCALE / depth, 24 * k, 200 * k) \
             * (1 + 0.04 * math.sin(self.t * 5))
         corner = r * 0.42
+        lw = self.uw(2)
         for cx, cyy, dx, dy in ((sx - r, sy - r, 1, 1), (sx + r, sy - r, -1, 1),
                                 (sx - r, sy + r, 1, -1), (sx + r, sy + r, -1, -1)):
-            pygame.draw.line(surf, GOLD, (cx, cyy), (cx + dx * corner, cyy), 2)
-            pygame.draw.line(surf, GOLD, (cx, cyy), (cx, cyy + dy * corner), 2)
+            pygame.draw.line(surf, GOLD, (cx, cyy), (cx + dx * corner, cyy), lw)
+            pygame.draw.line(surf, GOLD, (cx, cyy), (cx, cyy + dy * corner), lw)
         st = "梳洗" if bf.groom_t > 0 else bf.state_name()
-        label = self.font_small.render(f"神经元 · {st}", True, GOLD)
-        tr = label.get_rect(midbottom=(int(sx), int(sy - r - 6)))
-        pill = tr.inflate(14, 6)
-        self._glass_rect(surf, pill, fill=(10, 26, 22, 185), border=(255, 200, 60, 140), radius=8)
+        label = self.wfont("small").render(f"脉冲脑蝇 · {st}", True, GOLD)
+        tr = label.get_rect(midbottom=(int(sx), int(sy - r - self.uw(6))))
+        pill = tr.inflate(self.uw(14), self.uw(6))
+        self._glass_rect(surf, pill, fill=(10, 26, 22, 185), border=(255, 200, 60, 140),
+                         radius=self.uw(8), lw=self.uw(1))
         surf.blit(label, tr)
 
     def _draw_hud(self):
+        """HUD 画在屏幕原生像素上：所有几何量经 u() 从设计分辨率等比放大，布局不变。"""
         surf = self.screen
+        u = self.u
+        sw, sh = surf.get_size()
+        lw = max(1, u(1))
+        text = self.text
         self._ui_buttons = []
 
         # ---- 1. 左上角毛玻璃战绩与状态卡 ----
-        card = pygame.Rect(16, 14, 344, 76)
-        self._glass_rect(surf, card, fill=(8, 28, 24, 184), border=(136, 202, 174, 108), radius=14)
-        sc_txt = self.font_big.render(f"得分 {self.score:,}", True, (242, 250, 242))
-        surf.blit(sc_txt, (card.x + 14, card.y + 8))
+        card = pygame.Rect(u(16), u(14), u(344), u(76))
+        self._glass_rect(surf, card, fill=(8, 28, 24, 184), border=(136, 202, 174, 108),
+                         radius=u(14), lw=lw)
+        surf.blit(self.font_big.render(f"得分 {self.score:,}", True, (242, 250, 242)),
+                  (card.x + u(14), card.y + u(8)))
 
         if self.combo >= 2:
             pulse = 0.5 + 0.5 * math.sin(self.t * 10.0)
             c_col = (255, int(196 + 40 * pulse), 72)
             c_lab = self.font_small.render(f"×{self.combo} 连击", True, (24, 24, 16))
-            cr = c_lab.get_rect(topright=(card.right - 14, card.y + 12))
-            pill = cr.inflate(14, 6)
-            pygame.draw.rect(surf, c_col, pill, border_radius=9)
+            cr = c_lab.get_rect(topright=(card.right - u(14), card.y + u(12)))
+            pygame.draw.rect(surf, c_col, cr.inflate(u(14), u(6)), border_radius=u(9))
             surf.blit(c_lab, cr)
         else:
-            eat_txt = self.font_small.render(f"捕食 {self.frog.eaten} · 跳跃 {self.frog.hops}",
-                                             True, (180, 218, 198))
-            surf.blit(eat_txt, eat_txt.get_rect(topright=(card.right - 14, card.y + 15)))
+            eat_txt = text(f"捕食 {self.frog.eaten} · 跳跃 {self.frog.hops}", (180, 218, 198))
+            surf.blit(eat_txt, eat_txt.get_rect(topright=(card.right - u(14), card.y + u(15))))
 
         # 舌头充能进度条 + 存活果蝇数
         cd = self.frog.cooldown
         ready_f = 1.0 if cd <= 0 else clamp(1.0 - cd / 0.95, 0.0, 1.0)
-        bar_bg = pygame.Rect(card.x + 14, card.y + 50, 142, 10)
-        pygame.draw.rect(surf, (24, 48, 40), bar_bg, border_radius=5)
+        bar_bg = pygame.Rect(card.x + u(14), card.y + u(50), u(142), u(10))
+        pygame.draw.rect(surf, (24, 48, 40), bar_bg, border_radius=u(5))
         bar_col = (108, 232, 168) if cd <= 0 else (238, 194, 92)
-        pygame.draw.rect(surf, bar_col, (bar_bg.x, bar_bg.y, max(6, int(bar_bg.w * ready_f)), 10),
-                         border_radius=5)
+        pygame.draw.rect(surf, bar_col, (bar_bg.x, bar_bg.y, max(u(6), int(bar_bg.w * ready_f)), bar_bg.h),
+                         border_radius=u(5))
         cd_label = self.font_small.render("舌头就绪" if cd <= 0 else f"{cd:.1f}s", True,
                                           (206, 238, 220))
-        surf.blit(cd_label, (bar_bg.right + 8, bar_bg.y - 4))
-        alive_txt = self.font_small.render(f"果蝇 {len(self.flies)}/{TARGET_FLIES}", True,
-                                           (168, 206, 186))
-        surf.blit(alive_txt, alive_txt.get_rect(topright=(card.right - 14, bar_bg.y - 4)))
+        surf.blit(cd_label, (bar_bg.right + u(8), bar_bg.y - u(4)))
+        alive_txt = text(f"果蝇 {len(self.flies)}/{TARGET_FLIES}", (168, 206, 186))
+        surf.blit(alive_txt, alive_txt.get_rect(topright=(card.right - u(14), bar_bg.y - u(4))))
 
         # ---- 2. 右上角可点击快捷胶囊按钮栏 ----
-        cam_names = {"free": "自由视角", "frog": "跟随青蛙", "brain": "锁定神经"}
+        cam_names = {"free": "视角·自由", "frog": "视角·青蛙", "brain": "视角·脑蝇"}
         btns = [
-            ("brain", f"神经 [B]", self.show_brain, GOLD),
+            ("brain", "大脑监测 [B]", self.show_brain, GOLD),
             ("cam", f"{cam_names[self.cam_mode]} [C]", self.cam_mode != "free", (128, 224, 212)),
-            ("auto", f"演示 [A]", self.autopilot, (124, 226, 152)),
-            ("mute", f"{'静音' if self.sounds.muted else '音效'} [M]", not self.sounds.muted, (176, 214, 196)),
+            ("auto", "自动托管 [T]", self.autopilot, (124, 226, 152)),
+            ("mute", f"音效·{'关' if self.sounds.muted else '开'} [M]", not self.sounds.muted, (176, 214, 196)),
             ("pause", f"{'继续' if self.paused else '暂停'} [P]", self.paused, (255, 190, 110)),
-            ("reset", "重置 [R]", False, (186, 214, 202)),
+            ("reset", "视角复位 [R]", False, (186, 214, 202)),
+            ("quality", f"画质·{self.quality_name()} [K]", self.res_scale < 1.0, (168, 196, 236)),
         ]
-        bx = W - 16
-        for act, text, active, accent in reversed(btns):
-            lab = self.font_small.render(text, True, (244, 250, 245) if active else (196, 222, 208))
-            bw = lab.get_width() + 20
-            rect = pygame.Rect(bx - bw, 16, bw, 32)
+        bx = sw - u(16)
+        for act, label_s, active, accent in reversed(btns):
+            lab = text(label_s, (244, 250, 245) if active else (196, 222, 208))
+            bw = lab.get_width() + u(20)
+            rect = pygame.Rect(bx - bw, u(16), bw, u(32))
             hovered = rect.collidepoint(self._mouse_pos)
             fill = (*accent[:3], 64) if active else ((32, 68, 56, 195) if hovered else (10, 30, 26, 178))
             border = (*accent[:3], 210) if active else ((170, 224, 198, 150) if hovered else (120, 180, 156, 95))
-            self._glass_rect(surf, rect, fill=fill, border=border, radius=10)
+            self._glass_rect(surf, rect, fill=fill, border=border, radius=u(10), lw=lw)
             surf.blit(lab, lab.get_rect(center=rect.center))
             self._ui_buttons.append((rect, act))
-            bx -= bw + 8
+            bx -= bw + u(8)
 
         # ---- 3. 右侧毛玻璃脉冲神经网络实时观察面板 ----
         if self.show_brain:
             bf = self.brain_fly()
             if bf:
-                panel = pygame.Rect(W - 294, 58, 278, 312)
+                panel = pygame.Rect(sw - u(294), u(58), u(278), u(312))
                 self._glass_rect(surf, panel, fill=(10, 28, 24, 196),
-                                 border=(255, 200, 60, 165), radius=14)
+                                 border=(255, 200, 60, 165), radius=u(14), lw=lw)
                 st = "梳洗" if bf.groom_t > 0 else bf.state_name()
-                title = self.font_small.render(f"神经元果蝇 · {st}", True, GOLD)
-                surf.blit(title, (panel.x + 14, panel.y + 10))
-                gf_cnt = self.font_small.render(f"GF 逃逸 {bf.brain.gf_count} 次", True, (186, 214, 196))
-                surf.blit(gf_cnt, gf_cnt.get_rect(topright=(panel.right - 14, panel.y + 10)))
+                title = text(f"脉冲脑蝇 · {st}", GOLD)
+                surf.blit(title, (panel.x + u(14), panel.y + u(10)))
+                gf_cnt = text(f"GF 逃逸 {bf.brain.gf_count} 次", (186, 214, 196))
+                surf.blit(gf_cnt, gf_cnt.get_rect(topright=(panel.right - u(14), panel.y + u(10))))
 
                 for i, (name, act, fired) in enumerate(bf.neurons()):
-                    yy = panel.y + 38 + i * 24
-                    lab = self.font_small.render(name, True, (214, 236, 222))
-                    surf.blit(lab, (panel.x + 14, yy))
-                    bx0, bw0 = panel.x + 74, 178
-                    pygame.draw.rect(surf, (28, 48, 40), (bx0, yy + 2, bw0, 12), border_radius=5)
+                    yy = panel.y + u(38 + i * 24)
+                    lab = text(name, (214, 236, 222))
+                    surf.blit(lab, (panel.x + u(14), yy))
+                    bx0, bw0 = panel.x + u(74), u(178)
+                    bh0, by0 = u(12), yy + u(2)
+                    pygame.draw.rect(surf, (28, 48, 40), (bx0, by0, bw0, bh0), border_radius=u(5))
                     color = (255, 96, 74) if fired else (112, 224, 162)
                     if act > 0.01:
-                        pygame.draw.rect(surf, color, (bx0, yy + 2, max(4, int(bw0 * act)), 12),
-                                         border_radius=5)
+                        pygame.draw.rect(surf, color, (bx0, by0, max(u(4), int(bw0 * act)), bh0),
+                                         border_radius=u(5))
                     # -52mV 发放阈值刻度线
-                    pygame.draw.line(surf, (255, 230, 140), (bx0 + bw0 - 2, yy), (bx0 + bw0 - 2, yy + 16), 1)
+                    pygame.draw.line(surf, (255, 230, 140), (bx0 + bw0 - u(2), yy),
+                                     (bx0 + bw0 - u(2), yy + u(16)), lw)
 
                 # 习惯化与饥饿度实时指示条
-                extra_y = panel.y + 140
-                pygame.draw.line(surf, (76, 114, 96), (panel.x + 14, extra_y - 6),
-                                 (panel.right - 14, extra_y - 6), 1)
+                extra_y = panel.y + u(140)
+                pygame.draw.line(surf, (76, 114, 96), (panel.x + u(14), extra_y - u(6)),
+                                 (panel.right - u(14), extra_y - u(6)), lw)
                 for idx, (lbl, val, bar_c) in enumerate((
                     ("习惯化", bf.brain.hab, (124, 196, 240)),
                     ("饥饿度", bf.hunger, (242, 184, 86)),
                 )):
-                    yy = extra_y + idx * 24
-                    surf.blit(self.font_small.render(lbl, True, (194, 220, 204)), (panel.x + 14, yy))
-                    bx0, bw0 = panel.x + 74, 178
-                    pygame.draw.rect(surf, (28, 48, 40), (bx0, yy + 2, bw0, 10), border_radius=4)
+                    yy = extra_y + idx * u(24)
+                    surf.blit(text(lbl, (194, 220, 204)), (panel.x + u(14), yy))
+                    bx0, bw0 = panel.x + u(74), u(178)
+                    bh0, by0 = u(10), yy + u(2)
+                    pygame.draw.rect(surf, (28, 48, 40), (bx0, by0, bw0, bh0), border_radius=u(4))
                     if val > 0.01:
-                        pygame.draw.rect(surf, bar_c, (bx0, yy + 2, max(4, int(bw0 * val)), 10),
-                                         border_radius=4)
+                        pygame.draw.rect(surf, bar_c, (bx0, by0, max(u(4), int(bw0 * val)), bh0),
+                                         border_radius=u(4))
 
                 notes = [
                     "GF 巨纤维逃逸: 初遇170 / 习惯化70",
@@ -1258,62 +1445,62 @@ class Game:
                     "REST 歇息闸门: 悬停食饵上方降落",
                     "习惯化越高越敢近距离抢食，跃影清零",
                 ]
-                ny = extra_y + 58
-                pygame.draw.line(surf, (76, 114, 96), (panel.x + 14, ny - 6),
-                                 (panel.right - 14, ny - 6), 1)
+                ny = extra_y + u(58)
+                pygame.draw.line(surf, (76, 114, 96), (panel.x + u(14), ny - u(6)),
+                                 (panel.right - u(14), ny - u(6)), lw)
                 for i, s in enumerate(notes):
-                    note = self.font_small.render(s, True, (180, 206, 190))
-                    surf.blit(note, (panel.x + 14, ny + i * 20))
+                    surf.blit(text(s, (180, 206, 190)), (panel.x + u(14), ny + i * u(20)))
 
         # ---- 4. 底部半透明控制提示胶囊 ----
         if self.show_hints:
-            hint_str = "WASD 游动 · 长按空格 蓄力跳 · 单击/F 吐舌 · 拖曳/滚轮 视角 · B 神经 · C 追踪 · H 隐藏提示"
-            hint_surf = self.font_small.render(hint_str, True, (218, 238, 226))
-            hr = hint_surf.get_rect(midbottom=(W // 2, H - 14))
-            hpill = hr.inflate(26, 10)
-            self._glass_rect(surf, hpill, fill=(8, 26, 22, 165), border=(128, 190, 166, 86), radius=12)
+            hint_str = ("WASD 游动 · 长按空格 蓄力跳 · 单击/F 吐舌 · 拖曳/滚轮 视角 · "
+                        "B 大脑监测 · C 视角 · T 托管 · K 画质 · H 提示")
+            hint_surf = text(hint_str, (218, 238, 226))
+            hr = hint_surf.get_rect(midbottom=(sw // 2, sh - u(14)))
+            self._glass_rect(surf, hr.inflate(u(26), u(10)), fill=(8, 26, 22, 165),
+                             border=(128, 190, 166, 86), radius=u(12), lw=lw)
             surf.blit(hint_surf, hr)
 
         # ---- 5. 暂停与说明浮层 ----
         if self.paused:
-            dim = pygame.Surface((W, H), pygame.SRCALPHA)
+            dim = pygame.Surface((sw, sh), pygame.SRCALPHA)
             dim.fill((6, 18, 15, 110))
             surf.blit(dim, (0, 0))
-            box = pygame.Rect(W // 2 - 220, H // 2 - 145, 440, 290)
-            self._glass_rect(surf, box, fill=(10, 32, 27, 225), border=(152, 218, 188, 150), radius=18)
+            box = pygame.Rect(sw // 2 - u(220), sh // 2 - u(145), u(440), u(290))
+            self._glass_rect(surf, box, fill=(10, 32, 27, 225), border=(152, 218, 188, 150),
+                             radius=u(18), lw=lw)
             t_pause = self.font_big.render("已暂停 · 果蝇池塘 3D", True, (244, 252, 244))
-            surf.blit(t_pause, t_pause.get_rect(midtop=(box.centerx, box.y + 22)))
+            surf.blit(t_pause, t_pause.get_rect(midtop=(box.centerx, box.y + u(22))))
             stat_s = self.font.render(f"得分 {self.score:,} · 捕食 {self.frog.eaten} · 最高连击 ×{max(1, self.best_combo)}",
                                       True, GOLD)
-            surf.blit(stat_s, stat_s.get_rect(midtop=(box.centerx, box.y + 68)))
+            surf.blit(stat_s, stat_s.get_rect(midtop=(box.centerx, box.y + u(68))))
             tips = [
                 "· WASD / 方向键：池中游动与转向",
                 "· 长按空格：蓄力预览抛物落点后起跳压杀",
                 "· 左键单击 / F：瞄准或自由挥舌捕食",
-                "· 金色框为脉冲神经网络果蝇（捕获 +300×连击）",
+                "· 金色框为脉冲脑蝇（SNN 驱动，捕获 +300×连击）",
                 "· 右键拖动旋转 · 左键拖动平移 · 滚轮缩放",
             ]
             for i, line in enumerate(tips):
-                ls = self.font_small.render(line, True, (206, 230, 216))
-                surf.blit(ls, (box.x + 36, box.y + 108 + i * 24))
-            res_rect = pygame.Rect(box.centerx - 82, box.bottom - 54, 164, 36)
-            self._glass_rect(surf, res_rect, fill=(92, 196, 144, 90), border=(150, 240, 192, 200), radius=10)
+                surf.blit(text(line, (206, 230, 216)), (box.x + u(36), box.y + u(108 + i * 24)))
+            res_rect = pygame.Rect(box.centerx - u(82), box.bottom - u(54), u(164), u(36))
+            self._glass_rect(surf, res_rect, fill=(92, 196, 144, 90), border=(150, 240, 192, 200),
+                             radius=u(10), lw=lw)
             rl = self.font.render("继续游戏 [P]", True, (246, 254, 248))
             surf.blit(rl, rl.get_rect(center=res_rect.center))
             self._ui_buttons.append((res_rect, "resume"))
 
     # ---------- 主循环 ----------
-    def _apply_display(self):
-        """窗口模式与全屏之间切换；SCALED 保证 1280x800 画面等比铺满。"""
-        flags = pygame.SCALED | pygame.FULLSCREEN if self.fullscreen \
-            else pygame.SCALED | pygame.RESIZABLE
-        self.screen = pygame.display.set_mode((W, H), flags)
+    def flip(self):
+        if self.win is not None:
+            self.win.flip()
+        else:
+            pygame.display.flip()
 
     def run(self):
         clock = pygame.time.Clock()
-        running = True
         self._pending_jump = None
-        while running:
+        while True:
             dt = min(clock.tick(FPS) / 1000.0, 1 / 20)
             tongue_cmd = False
             quit_req = False
@@ -1321,6 +1508,8 @@ class Game:
                 t_cmd, q_req = self.handle_event(e)
                 tongue_cmd = tongue_cmd or t_cmd
                 quit_req = quit_req or q_req
+            if quit_req:                      # Esc 或关闭窗口
+                break
             keys = pygame.key.get_pressed()
             ix = (keys[pygame.K_RIGHT] + keys[pygame.K_d]
                   - keys[pygame.K_LEFT] - keys[pygame.K_a])
@@ -1348,7 +1537,7 @@ class Game:
 
             self.simulate(dt, move, jump_cmd, tongue_cmd, jump_power=jump_pw)
             self.draw()
-            pygame.display.flip()
+            self.flip()
         pygame.quit()
 
 
@@ -1374,9 +1563,18 @@ def selftest(frames=1800):
     print("[selftest] PASS ✓")
 
 
+def _res_scale_from_args(argv):
+    """--res-scale 0.5：指定世界层渲染比例（1.0 原生 / 0.75 均衡 / 0.5 流畅）。"""
+    if "--res-scale" in argv:
+        i = argv.index("--res-scale")
+        if i + 1 < len(argv):
+            return float(argv[i + 1])
+    return 1.0
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
     else:
         pygame.init()
-        Game().run()
+        Game(res_scale=_res_scale_from_args(sys.argv)).run()

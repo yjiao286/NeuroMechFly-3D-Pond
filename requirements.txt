@@ -1,3 +1,4 @@
 # 运行游戏本体所需的最小依赖 / Minimal deps to run the game
-pygame-ce>=2.5.0
+# pygame.Window.get_surface() / flip() (native HiDPI window surface) need pygame-ce >= 2.5.2
+pygame-ce>=2.5.2
 numpy>=1.24
