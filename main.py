@@ -23,7 +23,8 @@ import pygame
 import models
 import scenery
 from fly_brain import FlyBrain
-from render3d import Camera3D, Painter, SubCamera, V3, clamp, segment, sphere
+from render3d import (Camera3D, Painter, SubCamera, V3, add_light, clamp,
+                      limb, segment, sphere)
 from sounds import SoundKit
 
 W, H = 1280, 800
@@ -205,15 +206,21 @@ class Frog:
         models.draw_frog(painter, cam, self, t, pads)
 
     def draw_tongue(self, painter, cam, t):
-        """舌头伸得很长, 必须画在生物精灵画布之外(否则会被裁掉)。"""
+        """立体舌头：平滑连续锥形肉粉舌体沿甩动弧线伸出，末端带粘液球头。"""
         if not self.tongue or not self.tongue["tip"]:
             return
         tip = self.tongue["tip"]
         mouth = self.mouth_pos()
-        for i in range(7):
-            p = mouth.lerp(tip, i / 6)
-            sphere(painter, cam, p, 4.6 - 1.5 * (i / 6), (214, 68, 68))
-        sphere(painter, cam, tip, 6.2, (238, 128, 128))
+        mid = mouth.lerp(tip, 0.5)
+        mid.z += 4.2
+        base_col = (228, 96, 108)
+        limb(painter, cam, mouth, mid, 4.0, base_col, taper=0.78,
+             shade_ratio=0.94, bias=0.25, layer=Painter.MAIN)
+        limb(painter, cam, mid, tip, 3.1, add_light(base_col, 0.12), taper=0.72,
+             shade_ratio=0.94, bias=0.26, layer=Painter.MAIN)
+        sphere(painter, cam, tip, 5.6, (244, 136, 148), bias=0.32, layer=Painter.MAIN, sheen=0.8)
+        sphere(painter, cam, tip + V3(-1.2, -1.0, 2.0), 1.7, (255, 224, 228),
+               bias=0.38, layer=Painter.MAIN, sheen=0.0)
 
 
 class FlyBase:

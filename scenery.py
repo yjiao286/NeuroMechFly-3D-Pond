@@ -1,8 +1,7 @@
-"""3D 池塘场景：水面、焦散、涟漪、荷叶荷花、食饵、沙岸/岩石/草丛/芦苇/灌木与天空。
+"""3D 池塘自然生态场景：大气渐变天空、有机距离场水体、连续地形岸坡、
+SoftZCanvas 苔藓巨岩与分层灌木、摇曳芦苇香蒲、微翘荷叶、三层雕塑荷花与诱人食饵。
 
-视觉做法：所有平面物都带"受光"层次（边缘压暗 → 向光面提亮 → 高光/镜面），
-水面用低频涌浪 + 高频纹样 + 焦散三层叠加，落地物一律带柔光阴影。
-层间仍用微小深度偏置(bias)防穿模：同一物体各层显式错开排序。
+彻底消除旧版直角盒子岸墙与气球灌木，保持全部公共常量与接口兼容 main.py。
 """
 
 from __future__ import annotations
@@ -13,46 +12,41 @@ import random
 import numpy as np
 import pygame
 
-from render3d import (LIGHT_XY, V3, add_light, clamp, dome, flat_polygon, limb, mix,
-                      polyline, segment, shade, soft_shadow, sphere,
-                      Painter)
+from render3d import (LIGHT_XY, Painter, SoftZCanvas, V3, add_light, clamp,
+                      dome, draw_mesh, flat_polygon, limb, mix, polyline,
+                      segment, shade, soft_shadow, sphere)
 
 POND_W2, POND_H2 = 620, 350          # 池塘半宽 / 半高（世界单位）
-WATER_S = (30, 76, 66)               # 近岸水色（南）
-WATER_M = (52, 104, 92)              # 中段
-WATER_N = (116, 156, 146)            # 远岸水色（北，大气雾化）
-GLINT = (226, 240, 232)              # 水面高光
-FOAM = (206, 226, 214)               # 岸边泡沫
-SAND = (204, 184, 146)
-SAND_WET = (150, 128, 96)            # 水线附近的湿沙
-SAND_TOP = (222, 204, 168)
-MEADOW = (96, 132, 66)
-BANK_H = 18                          # 岸高
+WATER_S = (28, 74, 64)
+WATER_M = (48, 102, 88)
+WATER_N = (112, 154, 144)
+GLINT = (236, 246, 238)
+FOAM = (214, 232, 222)
+SAND = (198, 176, 136)
+SAND_WET = (138, 116, 86)
+SAND_TOP = (218, 198, 160)
+MEADOW = (94, 134, 62)
+BANK_H = 18                          # 岸高基准
 PAD_TOP = 2.2                        # 荷叶叶面高度
 
 
-def _lerp_color(a, b, f):
-    return tuple(int(a[k] + (b[k] - a[k]) * f) for k in range(3))
-
-
 def _hash01(i, j, k=0):
-    """确定性伪随机(0~1)，用于给水面/沙面加纹样，不随帧抖动。"""
+    """确定性伪随机(0~1)，不随帧抖动。"""
     n = (int(i) * 73856093) ^ (int(j) * 19349663) ^ (int(k) * 83492791)
     n &= 0xFFFFFFFF
     n = (n ^ (n >> 13)) * 1274126177 & 0xFFFFFFFF
     return ((n ^ (n >> 16)) & 0xFFFF) / 65535.0
 
 
-# ---------------------------------------------------------------- 有机岸线
+# ---------------------------------------------------------------- 有机岸线与连续地形框架
 _SHORE_BASE = None
+_SHORE_FRAME = None
 
 
 def _shore_base():
     """静态有机池岸：96 个 (x, y, nx, ny, s)。
 
-    把矩形水边界沿内法线做不均匀收缩(三种频率的正弦叠加)，得到不规则但
-    平滑的池边；nx/ny 指向池心，s 是归一化周长参数。确定性生成，不随帧变化。
-    收缩量限制在 14~56，保证水线永远在游戏活动区(±545/±285)之外。
+    保证水线永远在游戏活动区(±545/±285)之外，同时形成自然湾曲。
     """
     global _SHORE_BASE
     if _SHORE_BASE is None:
@@ -62,13 +56,13 @@ def _shore_base():
         for i in range(96):
             s = i / 96
             d = s * per
-            if d < w:                                   # 南边
+            if d < w:
                 bx, by, nx, ny = -pw + d, -ph, 0, 1
-            elif d < w + 2 * ph:                        # 东边
+            elif d < w + 2 * ph:
                 bx, by, nx, ny = pw, -ph + (d - w), -1, 0
-            elif d < 2 * w + 2 * ph:                    # 北边
+            elif d < 2 * w + 2 * ph:
                 bx, by, nx, ny = pw - (d - w - 2 * ph), ph, 0, -1
-            else:                                       # 西边
+            else:
                 bx, by, nx, ny = -pw, ph - (d - 2 * w - 2 * ph), 1, 0
             inset = (30 + 17 * math.sin(s * math.tau * 2 + 1.3)
                      + 9 * math.sin(s * math.tau * 5 + 4.1)
@@ -79,8 +73,36 @@ def _shore_base():
     return _SHORE_BASE
 
 
+def _shore_frame():
+    """平滑后的岸线外法线框架：[(x, y, ox, oy, s)]，保证外扩永不自交或折返。"""
+    global _SHORE_FRAME
+    if _SHORE_FRAME is None:
+        base = _shore_base()
+        # 用椭圆规范化径向向量 (x/POND_W2, y/POND_H2) 作为基础外法线：
+        # 对星形池岸而言严格朝外且在四角处完全光滑，绝不跨越池心。
+        raw = []
+        for (x, y, _nx, _ny, s) in base:
+            ox = x / POND_W2
+            oy = y / POND_H2
+            L = math.hypot(ox, oy) or 1.0
+            raw.append((ox / L, oy / L))
+        n = len(raw)
+        sm = list(raw)
+        for _ in range(3):
+            nxt = []
+            for i in range(n):
+                ox = 0.25 * sm[(i - 1) % n][0] + 0.5 * sm[i][0] + 0.25 * sm[(i + 1) % n][0]
+                oy = 0.25 * sm[(i - 1) % n][1] + 0.5 * sm[i][1] + 0.25 * sm[(i + 1) % n][1]
+                L = math.hypot(ox, oy) or 1.0
+                nxt.append((ox / L, oy / L))
+            sm = nxt
+        _SHORE_FRAME = [(base[i][0], base[i][1], sm[i][0], sm[i][1], base[i][4])
+                        for i in range(n)]
+    return _SHORE_FRAME
+
+
 def shore_line(t):
-    """某一时刻的水线：静态岸线加轻微吞吐(两簇不同频率的呼吸波)。"""
+    """某一时刻的水线：静态岸线加轻微呼吸起伏。"""
     out = []
     for (bx, by, nx, ny, s) in _shore_base():
         lap = (2.4 * math.sin(s * math.tau * 3 - t * 1.05)
@@ -90,7 +112,7 @@ def shore_line(t):
 
 
 def inside_shore(px, py):
-    """点是否在静态水线以内(射线法)。布景(浮萍等)用它在岸边留白。"""
+    """点是否在静态水线以内(射线法)。"""
     pts = _shore_base()
     inside = False
     n = len(pts)
@@ -104,22 +126,39 @@ def inside_shore(px, py):
     return inside
 
 
-def _beach_band(px, py, nx, ny):
-    """岸点沿外法线到堤壁的距离(多留 12 压进墙脚，防止露缝)。"""
-    if nx > 0:
-        return POND_W2 - px + 12
-    if nx < 0:
-        return px + POND_W2 + 12
-    if ny > 0:
-        return py + POND_H2 + 12
-    return POND_H2 - py + 12
-
-
+# ---------------------------------------------------------------- 天空、远山与云朵
+_SKY_CACHE = {}
 _CLOUD_CACHE = {}
 
 
+def _sky_strip(hy, w):
+    """无条带的逐像素大气渐变天空缓存条。"""
+    key = (hy, w)
+    img = _SKY_CACHE.get(key)
+    if img is None and hy > 0:
+        f = np.linspace(0.0, 1.0, hy, dtype=np.float32)[:, None]
+        c_top = np.array((68, 118, 168), np.float32)
+        c_mid = np.array((148, 190, 218), np.float32)
+        c_hor = np.array((232, 224, 196), np.float32)
+        c_warm = np.array((244, 214, 172), np.float32)
+
+        t1 = np.clip(f / 0.65, 0.0, 1.0) ** 0.9
+        t2 = np.clip((f - 0.55) / 0.45, 0.0, 1.0) ** 1.15
+        t3 = np.clip((f - 0.80) / 0.20, 0.0, 1.0) ** 1.3
+        rgb = c_top * (1.0 - t1) + c_mid * t1
+        rgb = rgb * (1.0 - t2) + c_hor * t2
+        rgb = rgb * (1.0 - t3 * 0.6) + c_warm * (t3 * 0.6)
+        arr = np.clip(rgb, 0, 255).astype(np.uint8)
+        strip = pygame.image.frombuffer(arr.tobytes(), (1, hy), "RGB")
+        img = pygame.transform.smoothscale(strip, (w, hy))
+        if len(_SKY_CACHE) > 12:
+            _SKY_CACHE.clear()
+        _SKY_CACHE[key] = img
+    return img
+
+
 def _cloud_sprite(blobs=6, size=128):
-    """预生成一朵柔边云(SRCALPHA 贴图)，避免每帧算羽化。"""
+    """预生成带亮顶与冷蓝阴影底的双色调积云贴图。"""
     key = (blobs, size)
     surf = _CLOUD_CACHE.get(key)
     if surf is None:
@@ -127,11 +166,17 @@ def _cloud_sprite(blobs=6, size=128):
         for i in range(blobs):
             f = (i + 0.5) / blobs
             cx = size * (0.18 + 0.64 * f)
-            cy = size * (0.60 - 0.20 * math.sin(f * math.pi))
-            r = size * (0.16 + 0.12 * math.sin(f * 2.4))
+            cy = size * (0.60 - 0.22 * math.sin(f * math.pi))
+            r = size * (0.15 + 0.12 * math.sin(f * 2.4))
+            # 冷蓝灰云底阴影
+            for k in range(3, 0, -1):
+                a = int(34 * (1 - k / 4.0) + 8)
+                pygame.draw.circle(surf, (186, 206, 226, a),
+                                   (int(cx + 2), int(cy + size * 0.06)), int(r * k / 3), 0)
+            # 暖白受光云冠
             for k in range(4, 0, -1):
                 a = int(52 * (1 - k / 5.0) + 12)
-                pygame.draw.circle(surf, (255, 255, 255, a),
+                pygame.draw.circle(surf, (255, 252, 246, a),
                                    (int(cx), int(cy)), int(r * k / 4), 0)
         _CLOUD_CACHE[key] = surf
     return surf
@@ -143,80 +188,106 @@ _CLOUDS = [(2.1, 900, 6200, 6), (3.4, 1350, 8200, 8), (4.6, 700, 5400, 5),
 
 
 def draw_sky(surf, cam, t):
-    """天空：天顶冷色 → 地平线暖光的渐变 + 太阳辉光 + 缓慢飘动的云。"""
+    """大气渐变天空 + 太阳辉光 + 远山薄雾轮廓 + 积云。"""
     hor = cam.project(cam.pos + cam.fwd * 3000)
     if hor is None:
         return
-    hy = clamp(int(hor[1]), 0, surf.get_height())
-    bands = 20
-    for i in range(bands):
-        f = i / (bands - 1)
-        col = mix((92, 126, 158), (214, 216, 190), f ** 1.35)
-        col = mix(col, (236, 222, 186), max(0.0, f - 0.72) * 2.4)
-        y0 = int(hy * i / bands)
-        y1 = int(hy * (i + 1) / bands) + 1
-        pygame.draw.rect(surf, col, (0, y0, surf.get_width(), y1 - y0))
-    pygame.draw.rect(surf, (12, 40, 38), (0, hy, surf.get_width(), surf.get_height() - hy))
-    # 太阳辉光：沿主光方向在地平线附近洒一层暖光
+    w, h = surf.get_width(), surf.get_height()
+    hy = clamp(int(hor[1]), 0, h)
+    if hy > 0:
+        sky = _sky_strip(hy, w)
+        if sky is not None:
+            surf.blit(sky, (0, 0))
+    pygame.draw.rect(surf, (18, 48, 42), (0, hy, w, h - hy))
+
+    # 太阳辉光
     sun = cam.project(V3(LIGHT_XY[0] * 2400, LIGHT_XY[1] * 2400, 620))
     if sun and sun[1] < hy + 60:
         glow = _cloud_sprite(4, 96)
-        for k, alpha in ((7.0, 26), (3.6, 34), (1.6, 46)):
-            r = int(90 * k / 4)
+        for k, alpha in ((7.5, 28), (3.8, 38), (1.7, 52)):
+            r = int(92 * k / 4)
             img = pygame.transform.smoothscale(glow, (r * 2, r * 2))
             img.set_alpha(alpha)
             surf.blit(img, (int(sun[0] - r), int(sun[1] - r - 20)))
+
+    # 飘动积云
     for (ang, height, radius, blobs) in _CLOUDS:
-        drift = t * 22.0
+        drift = t * 18.0
         wx = math.cos(ang) * radius + drift
         wy = math.sin(ang) * radius * 0.6
         p = cam.project(V3(wx, wy, height))
         if p is None:
             continue
         sx, sy, depth = p
-        if not (-200 < sx < surf.get_width() + 200 and -120 < sy < hy + 40):
+        if not (-220 < sx < w + 220 and -120 < sy < hy + 30):
             continue
-        w = cam.screen_radius(radius * 0.45, depth) * 2.0
-        h = w * 0.42
-        if w < 8:
+        cw = cam.screen_radius(radius * 0.45, depth) * 2.0
+        ch = cw * 0.42
+        if cw < 8:
             continue
         img = pygame.transform.smoothscale(_cloud_sprite(blobs, 128),
-                                           (max(8, int(w)), max(8, int(h))))
-        img.set_alpha(150)
-        surf.blit(img, (int(sx - w / 2), int(sy - h / 2)))
+                                           (max(8, int(cw)), max(8, int(ch))))
+        img.set_alpha(155)
+        surf.blit(img, (int(sx - cw / 2), int(sy - ch / 2)))
+
+    # 远山薄雾轮廓（随水平视角平滑移动，消解地平线生硬直线）
+    if hy > 12:
+        yaw = math.atan2(cam.fwd.y, cam.fwd.x)
+        for ridge_col, amp, freq, spd, base_off in (
+            ((128, 158, 140), 26.0, 2.3, 1.0, 0.0),
+            ((104, 138, 114), 16.0, 3.8, 1.4, 2.0),
+        ):
+            pts = [(0, hy + 4)]
+            steps = 36
+            for i in range(steps + 1):
+                fx = i / steps
+                ang = yaw * spd + fx * 2.4 + base_off
+                elev = (0.45 + 0.35 * math.sin(ang * freq)
+                        + 0.20 * math.cos(ang * (freq * 1.9) + 1.1))
+                pts.append((int(fx * w), int(hy - elev * amp)))
+            pts.append((w, hy + 4))
+            pygame.draw.polygon(surf, ridge_col, pts)
 
 
-# ---------------------------------------------------------------- 水面(逐像素)
-# 水面是整幅画面最大的一块, 用多边形拼必然露格子。这里改成"逐像素解析":
-# 每个像素反投影到 z=0 的水面上得到世界坐标, 再解析地算浅深、菲涅尔天空反射、
-# 焦散与涟漪。静态部分(遮罩+基础水色)按机位缓存, 每帧只算会动的那几项。
-WATER_Q = 2                              # 静止机位: 1/2 分辨率(焦散最锐)
-WATER_Q_MOVING = 3                       # 转动镜头时降到 1/3: 每帧都要重算, 省一半时间
-DEEP = (33, 74, 65)                      # 池心深水
-SHALLOW = (118, 158, 124)                # 近岸浅水(能看见塘底)
-SKY_REFLECT = (152, 186, 186)            # 掠射角反射的天光
+# ---------------------------------------------------------------- 水面(有机距离场 + 焦散 + 阳光闪点)
+WATER_Q = 2
+WATER_Q_MOVING = 3
+DEEP = (26, 66, 58)                      # 池心深水
+MID_WATER = (46, 102, 86)                # 中段翡翠绿
+SHALLOW = (122, 162, 122)                # 近岸浅水(透出沙底)
+SKY_REFLECT = (158, 194, 200)
 _WATER_CACHE: dict = {}
 
 
 def _shore_mask(q, w, h, cam):
-    """岸线遮罩: 把岸线多边形投影后光栅化。
-
-    逐像素射线法(96 边 × 25 万像素)要几十毫秒; 交给 pygame 的 C 填充 + 一次
-    surfarray 读回只要 1~2 毫秒, 而且边界同样是像素级精确的。
-    """
+    """有机岸线遮罩光栅化。"""
     surf = pygame.Surface((w, h), pygame.SRCALPHA)
     pts = []
     for (x, y, nx, ny, _s) in _shore_base():
         d = V3(x, y, 0.3) - cam.pos
-        depth = max(cam.NEAR * 0.5, d.dot(cam.fwd))     # 近平面之后按夹住的深度投影
+        depth = max(cam.NEAR * 0.5, d.dot(cam.fwd))
         pts.append(((cam.cx + cam.focal * d.dot(cam.right) / depth) / q,
                     (cam.cy - cam.focal * d.dot(cam.up) / depth) / q))
     pygame.draw.polygon(surf, (255, 255, 255, 255), pts)
     return np.ascontiguousarray(pygame.surfarray.array_alpha(surf).T > 127)
 
 
+def _organic_shallow_field(mask, iters=12):
+    """从有机岸线遮罩扩散计算浅水过渡场：贴合每一个水湾，而非椭圆假边。"""
+    d = mask.astype(np.float32)
+    h, w = d.shape
+    if h < 4 or w < 4:
+        return d
+    for _ in range(iters):
+        core = (d[:-2, :-2] + d[:-2, 1:-1] + d[:-2, 2:]
+                + d[1:-1, :-2] + d[1:-1, 1:-1] + d[1:-1, 2:]
+                + d[2:, :-2] + d[2:, 1:-1] + d[2:, 2:]) * (1.0 / 9.0)
+        d[1:-1, 1:-1] = np.where(mask[1:-1, 1:-1], core, 0.0)
+    return np.clip(1.0 - d, 0.0, 1.0) ** 0.85
+
+
 def _water_plane(cam, q=WATER_Q):
-    """屏幕像素 → 水面世界坐标 + 岸线遮罩 + 基础水色(带机位缓存)。"""
+    """屏幕像素 → 水面世界坐标 + 有机浅水场 + 基础水色(按机位缓存)。"""
     key = (round(cam.pos.x, 2), round(cam.pos.y, 2), round(cam.pos.z, 2),
            round(cam.fwd.x, 4), round(cam.fwd.y, 4), round(cam.fwd.z, 4),
            round(cam.right.x, 4), round(cam.right.y, 4), round(cam.right.z, 4),
@@ -238,23 +309,33 @@ def _water_plane(cam, q=WATER_Q):
     Dz = fz + X[None, :] * rz + Y[:, None] * uz
     with np.errstate(divide="ignore", invalid="ignore"):
         tt = np.where(Dz < -1e-4, -cam.pos.z / Dz, np.inf)
-    tt = np.where(np.isfinite(tt), tt, 0.0).astype(np.float32)   # 打不到水面的像素归零
+    tt = np.where(np.isfinite(tt), tt, 0.0).astype(np.float32)
     wx = cam.pos.x + Dx * tt
     wy = cam.pos.y + Dy * tt
     mask = _shore_mask(q, w, h, cam) & (tt > 0.0)
     nrm = np.sqrt(Dx * Dx + Dy * Dy + Dz * Dz)
     graze = np.clip(1.0 - np.abs(Dz) / np.maximum(nrm, 1e-6), 0.0, 1.0) ** 2.2
+
+    shallow = _organic_shallow_field(mask, iters=14 if q == WATER_Q else 9)
+    # 中深过渡 + 浅水贴岸渐变
     rr = np.sqrt((wx / POND_W2) ** 2 + (wy / POND_H2) ** 2)
-    # 浅水是"贴着岸的一圈": rr→1(岸线) 时最浅, 池心(rr→0)最深。
-    # 之前写成 (1-rr) 正好反了——池心发亮、四角最黑, 看着就像池塘四角糊了墨。
-    shallow = np.clip((rr - 0.58) / 0.46, 0.0, 1.0) ** 0.90   # 宽而缓的浅滩过渡
-    deep = np.array(DEEP, np.float32)
-    near = np.array(SHALLOW, np.float32)
-    sky = np.array(SKY_REFLECT, np.float32)
-    col = deep + (near - deep) * shallow[..., None]
-    col = col + (sky - col) * (graze * 0.24)[..., None]
-    swell = 0.5 + 0.5 * np.sin(wx * 0.0042) * np.sin(wy * 0.0051)   # 大尺度涌浪
-    col = col * (0.965 + 0.07 * swell)[..., None]
+    mid_f = np.clip(rr * 1.15 - 0.10, 0.0, 1.0)
+    deep_c = np.array(DEEP, np.float32)
+    mid_c = np.array(MID_WATER, np.float32)
+    near_c = np.array(SHALLOW, np.float32)
+    sky_c = np.array(SKY_REFLECT, np.float32)
+
+    col = deep_c + (mid_c - deep_c) * mid_f[..., None]
+    col = col + (near_c - col) * shallow[..., None]
+    # 浅滩水底淡淡沙斑纹理
+    bed_mottle = 0.5 + 0.5 * np.sin(wx * 0.055 + np.cos(wy * 0.042)) * np.cos(wy * 0.062)
+    col = col * (1.0 + 0.08 * shallow * (bed_mottle - 0.5))[..., None]
+    # 菲涅尔天空掠射反射
+    col = col + (sky_c - col) * (graze * 0.28)[..., None]
+    # 大尺度涌浪微光
+    swell = 0.5 + 0.5 * np.sin(wx * 0.0046) * np.sin(wy * 0.0054)
+    col = col * (0.96 + 0.08 * swell)[..., None]
+
     base = np.zeros((h, w, 4), np.uint8)
     base[..., :3] = np.clip(col, 0, 255).astype(np.uint8)
     base[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
@@ -267,36 +348,37 @@ def _water_plane(cam, q=WATER_Q):
 
 
 def draw_pond(painter, cam, t, moving=False):
-    """水面(逐像素解析) + 岸边浅水带 + 水线亮边。
-
-    水面图像每 3 帧重建一次: 焦散本身是慢动作, 复用上一张完全看不出来,
-    但每帧省下的 numpy 混合与缩放是实打实的。
-    """
+    """逐像素解析水面(有机浅滩 + 双层阳光焦散 + 波峰闪点) + 呼吸水线泡沫。"""
     wp = _water_plane(cam, WATER_Q_MOVING if moving else WATER_Q)
     st = wp
-    if st.get("surf") is None or st.get("age", 0) >= 3:
+    if st.get("surf") is None or st.get("age", 0) >= 4:
         wx, wy, mask, shallow = wp["wx"], wp["wy"], wp["mask"], wp["shallow"]
         arr = wp["base"].copy()
         if mask.any():
             mx, my, ms = wx[mask], wy[mask], shallow[mask]
-            # 焦散: 两个方向都被慢波扭曲的正弦坐标系取"细亮线", 相乘成交叉光网。
-            u = (mx * 0.026 + 0.95 * np.sin(my * 0.011 + t * 0.20)
+            u = (mx * 0.028 + 0.95 * np.sin(my * 0.011 + t * 0.20)
                  + 0.45 * np.sin(mx * 0.008 - t * 0.13))
-            v = (my * 0.023 + 0.95 * np.sin(mx * 0.013 - t * 0.17)
+            v = (my * 0.024 + 0.95 * np.sin(mx * 0.013 - t * 0.17)
                  + 0.45 * np.sin(my * 0.009 + t * 0.15))
-            l1 = np.abs(np.sin(u)) ** 16
-            l2 = np.abs(np.sin(v)) ** 16
-            glow = np.clip(l1 + l2 + 1.5 * l1 * l2, 0.0, 1.0) * 0.44 * (0.30 + 0.70 * ms)
+            l1 = np.abs(np.sin(u)) ** 18
+            l2 = np.abs(np.sin(v)) ** 18
+            glow = np.clip(l1 + l2 + 1.6 * l1 * l2, 0.0, 1.0) * 0.46 * (0.28 + 0.72 * ms)
+
+            # 非对称斜向微光涟漪闪点（避免规则网格点阵）
+            s1 = np.sin(mx * 0.052 + my * 0.071 + t * 1.35 + np.sin(my * 0.02))
+            s2 = np.cos(mx * 0.083 - my * 0.044 - t * 1.15 + np.cos(mx * 0.025))
+            sparkle = (np.clip(s1 * s2, 0.0, 1.0) ** 14) * 0.28
+
             sub = arr[mask]
             rgb = sub[:, :3].astype(np.float32)
             glint = np.array(GLINT, np.float32)
-            rgb += (glint - rgb) * (glow * 0.34)[:, None]
+            rgb += (glint - rgb) * np.clip(glow * 0.36 + sparkle * 0.25, 0.0, 0.65)[:, None]
             sub[:, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
             arr[mask] = sub
         surf = pygame.image.frombuffer(arr.tobytes(), wp["size"], "RGBA")
         st["surf"] = pygame.transform.smoothscale(surf, (cam.w, cam.h))
         ys, xs = np.nonzero(mask)
-        q = wp["q"]                        # 必须用这张水面实际用的倍率(转动时是 WATER_Q_MOVING)
+        q = wp["q"]
         st["box"] = ((int(xs.min()) * q, int(ys.min()) * q,
                       int(xs.max()) * q + q, int(ys.max()) * q + q)
                      if xs.size else (0, 0, 0, 0))
@@ -304,12 +386,11 @@ def draw_pond(painter, cam, t, moving=False):
     st["age"] = st.get("age", 0) + 1
     img, (bx0, by0, bx1, by1) = st["surf"], st["box"]
     if bx1 > bx0:
-        rect = pygame.Rect(bx0, by0, bx1 - bx0, by1 - by0)
-        rect = rect.clip(pygame.Rect(0, 0, cam.w, cam.h))
+        rect = pygame.Rect(bx0, by0, bx1 - bx0, by1 - by0).clip(pygame.Rect(0, 0, cam.w, cam.h))
         painter.add(1e9, lambda s, img=img, rect=rect: s.blit(img, rect.topleft, rect),
                     Painter.WATER)
 
-    # 岸边: 贴在水侧的亮边(会随吞吐轻微移动, 画在 BANK 层)
+    # 水岸呼吸浅波细边（柔和半水色，避免生硬白框）
     shore = shore_line(t)
     n_s = len(shore)
     for i in range(n_s):
@@ -317,42 +398,77 @@ def draw_pond(painter, cam, t, moving=False):
         x1, y1, nx1, ny1, _ = shore[(i + 1) % n_s]
         flat_polygon(painter, cam,
                      [V3(x0, y0, 0.34), V3(x1, y1, 0.34),
-                      V3(x1 + nx1 * 2.4, y1 + ny1 * 2.4, 0.34),
-                      V3(x0 + nx0 * 2.4, y0 + ny0 * 2.4, 0.34)],
-                     mix(FOAM, (150, 190, 176), 0.35), layer=Painter.BANK)
+                      V3(x1 + nx1 * 1.8, y1 + ny1 * 1.8, 0.34),
+                      V3(x0 + nx0 * 1.8, y0 + ny0 * 1.8, 0.34)],
+                     mix(SHALLOW, FOAM, 0.34), layer=Painter.BANK)
+
+
+# ---------------------------------------------------------------- 连续有机 3D 地形(告别直角箱壁)
+def _terrain_rings():
+    """基于 _shore_frame() 构造从水底延伸至远方草地的有机 3D 环带网格顶点。"""
+    frame = _shore_frame()
+    # (基准外扩距离, 波幅, 频率, 相位, z基准, z波幅, 颜色)
+    specs = (
+        (-16.0, 0.0, 1, 0.0, -3.5, 0.0, (124, 118, 86)),                 # 0: 水下沙底
+        (0.0,   0.0, 1, 0.0,  0.22, 0.0, SAND_WET),                      # 1: 湿沙水线
+        (24.0,  4.5, 7, 0.8,  5.6, 1.0, mix(SAND_WET, SAND, 0.65)),      # 2: 沙岸斜坡
+        (56.0,  8.0, 5, 1.4, BANK_H, 1.6, (108, 144, 68)),               # 3: 草岸坡顶
+        (135.0, 12.0, 4, 0.3, BANK_H + 0.6, 1.2, MEADOW),                # 4: 近池草坪
+        (460.0, 18.0, 3, 2.0, BANK_H + 1.0, 1.0, (98, 136, 70)),         # 5: 中景缓坡草地
+        (1250.0, 0.0, 1, 0.0, BANK_H + 1.2, 0.0, (124, 152, 108)),        # 6: 远方浅雾草地
+        (3600.0, 0.0, 1, 0.0, BANK_H + 1.2, 0.0, (166, 184, 158)),       # 7: 天际草地边缘（融入地平雾）
+    )
+    rings = []
+    for off, amp, freq, ph, zb, zamp, col in specs:
+        ring = []
+        for idx, (x, y, ox, oy, s) in enumerate(frame):
+            d = off + amp * math.sin(s * math.tau * freq + ph)
+            z = zb + zamp * math.sin(s * math.tau * max(1, freq - 1) + ph * 1.3)
+            # 远环逐渐转向纯径向，保持外围圆整不交叉
+            if off > 100.0:
+                rl = math.hypot(x, y) or 1.0
+                rx, ry = x / rl, y / rl
+                blend = clamp((off - 100.0) / 400.0, 0.0, 1.0)
+                ux = ox * (1.0 - blend) + rx * blend
+                uy = oy * (1.0 - blend) + ry * blend
+                ul = math.hypot(ux, uy) or 1.0
+                ux, uy = ux / ul, uy / ul
+            else:
+                ux, uy = ox, oy
+            g = (_hash01(idx, int(off + 100), 31) - 0.5) * 0.08
+            c = mix(col, (240, 244, 224) if g > 0 else (56, 78, 44), abs(g))
+            ring.append((V3(x + ux * d, y + uy * d, z), c))
+        rings.append(ring)
+    return rings
+
+
+_TERRAIN_CACHE = None
+
+
+def _get_terrain_rings():
+    global _TERRAIN_CACHE
+    if _TERRAIN_CACHE is None:
+        _TERRAIN_CACHE = _terrain_rings()
+    return _TERRAIN_CACHE
 
 
 def draw_beach_base(painter, cam):
-    """静态湿沙滩带(水线→堤壁)与沙面湿痕：只跟机位有关, 供岸基缓存调用。"""
-    shore = _shore_base()
-    n_s = len(shore)
-    for i in range(n_s):                                  # 湿沙滩: 水线到堤壁之间的滩涂
-        x0, y0, nx0, ny0, _ = shore[i]
-        x1, y1, nx1, ny1, _ = shore[(i + 1) % n_s]
-        px0, py0 = x0 - nx0 * _beach_band(x0, y0, nx0, ny0), \
-            y0 - ny0 * _beach_band(x0, y0, nx0, ny0)
-        px1, py1 = x1 - nx1 * _beach_band(x1, y1, nx1, ny1), \
-            y1 - ny1 * _beach_band(x1, y1, nx1, ny1)
-        g1 = _hash01(i, 7, 51)
-        col = mix(SAND_WET, SAND, 0.30 + 0.42 * _hash01(i, 8, 52))
-        col = mix(col, (255, 250, 238) if g1 > 0.5 else (112, 94, 70),
-                  (g1 - 0.5 if g1 > 0.5 else 0.5 - g1) * 0.16)
-        flat_polygon(painter, cam,
-                     [V3(x0, y0, 0.3), V3(x1, y1, 0.3), V3(px1, py1, 0.3), V3(px0, py0, 0.3)],
-                     col, layer=Painter.WATER)
-    for i in range(n_s):                                  # 水线上方的常年湿痕(沙侧)
-        x0, y0, nx0, ny0, _ = shore[i]
-        x1, y1, nx1, ny1, _ = shore[(i + 1) % n_s]
-        flat_polygon(painter, cam,
-                     [V3(x0 - nx0 * 3.4, y0 - ny0 * 3.4, 0.33),
-                      V3(x1 - nx1 * 3.4, y1 - ny1 * 3.4, 0.33),
-                      V3(x1 - nx1 * 6.2, y1 - ny1 * 6.2, 0.33),
-                      V3(x0 - nx0 * 6.2, y0 - ny0 * 6.2, 0.33)],
-                     mix(FOAM, SAND_WET, 0.45), layer=Painter.WATER)
+    """水线内湿润浅滩（绘制在水面层，与岸坡无缝衔接）。"""
+    rings = _get_terrain_rings()
+    r0, r1 = rings[0], rings[1]
+    n = len(r0)
+    verts = [p for p, _ in r0] + [p for p, _ in r1]
+    faces = []
+    for i in range(n):
+        i1 = (i + 1) % n
+        col = mix(r0[i][1], r1[i][1], 0.5)
+        faces.append(((i, i1, n + i1, n + i), col))
+    draw_mesh(painter, cam, verts, faces, layer=Painter.WATER, cull=False,
+              spec=0.05, rim=0.0)
 
 
 class Ripples:
-    """扩散涟漪：3D 水面上的圆环（外圈淡、内圈亮，带一点高光）。"""
+    """扩散涟漪：3D 水面上的圆环（外圈 sunlit 亮边 + 内圈微暗水谷）。"""
 
     def __init__(self):
         self.items = []
@@ -383,19 +499,19 @@ class Ripples:
             k = max(0.0, min(1.0, it["life"] * min(1.0, it["strength"] + 0.3)))
             ring = [V3(it["pos"].x + it["r"] * math.cos(a),
                        it["pos"].y + it["r"] * math.sin(a), 0.8)
-                    for a in [2 * math.pi * i / 22 for i in range(23)]]
+                    for a in [math.tau * i / 28 for i in range(29)]]
             polyline(painter, cam, ring, mix(shade(FOAM, 0.55), FOAM, k),
                      2 if k > 0.5 else 1, layer=1)
-            if k > 0.35:                                   # 内圈暗一档, 涟漪才有"厚度"
-                inner = [V3(it["pos"].x + (it["r"] - 3) * math.cos(a),
-                            it["pos"].y + (it["r"] - 3) * math.sin(a), 0.74)
-                         for a in [2 * math.pi * i / 18 for i in range(19)]]
-                polyline(painter, cam, inner, mix(WATER_S, GLINT, 0.25 * k), 1, layer=1)
+            if k > 0.35:
+                inner = [V3(it["pos"].x + (it["r"] - 3.2) * math.cos(a),
+                            it["pos"].y + (it["r"] - 3.2) * math.sin(a), 0.74)
+                         for a in [math.tau * i / 22 for i in range(23)]]
+                polyline(painter, cam, inner, mix(WATER_S, GLINT, 0.28 * k), 1, layer=1)
 
 
+# ---------------------------------------------------------------- 微翘荷叶与三层雕塑荷花
 class LilyPad3D:
-    """荷叶：带缺口的圆叶, 叶面做受光渐变 + 放射叶脉 + 镜面高光, 随水波起伏。
-    叶影/叶面/内层/叶脉各层高度与 bias 显式错开防穿模。"""
+    """植物学荷叶：圆润微波浪边缘 + V 形裂口 + 卷边红褐叶缘 + 放射叶脉 + 晶亮水珠 + 三层立体荷花。"""
 
     def __init__(self, pos, r, with_flower=False):
         self.pos = pygame.math.Vector2(pos)
@@ -403,19 +519,28 @@ class LilyPad3D:
         self.phase = random.uniform(0, math.tau)
         self.notch = random.uniform(0, math.tau)
         self.flower = with_flower
-        self.tone = random.uniform(0.90, 1.12)                  # 每片叶子的个体色差
-        self.marks = [(random.uniform(0, math.tau), random.uniform(0.2, 0.75),
-                       random.uniform(1.5, 3.2), random.random() < 0.5)
-                      for _ in range(7)]                        # 叶面斑纹(预生成防抖动)
-        self.veins = [random.uniform(-0.28, 0.28) for _ in range(7)]
+        self.tone = random.uniform(0.90, 1.12)
+        self.marks = [(random.uniform(0, math.tau), random.uniform(0.2, 0.72),
+                       random.uniform(1.6, 3.0), random.random() < 0.5)
+                      for _ in range(7)]
+        self.veins = [random.uniform(-0.22, 0.22) for _ in range(8)]
+        self.drops = [(self.notch + random.uniform(0.9, 5.2),
+                       random.uniform(0.28, 0.68), random.uniform(1.1, 1.8))
+                      for _ in range(3)]
 
-    def leaf_pts(self, z, scale=1.0):
+    def leaf_pts(self, z, scale=1.0, cup=0.0):
         pts = [V3(self.pos.x, self.pos.y, z)]
-        a0 = self.notch + 0.30
-        for i in range(33):
-            a = a0 + (2 * math.pi - 0.60) * i / 32
-            pts.append(V3(self.pos.x + math.cos(a) * self.r * scale,
-                          self.pos.y + math.sin(a) * self.r * 0.92 * scale, z))
+        a0 = self.notch + 0.26
+        steps = 36
+        for i in range(steps + 1):
+            f = i / steps
+            a = a0 + (math.tau - 0.52) * f
+            # 叶片边缘轻微天然波浪，末端(靠近缺口处)平滑收进
+            edge_wob = 1.0 + 0.025 * math.sin(f * math.tau * 7 + self.phase)
+            lip_z = z + cup * (1.0 if 0.04 < f < 0.96 else 0.45)
+            pts.append(V3(self.pos.x + math.cos(a) * self.r * scale * edge_wob,
+                          self.pos.y + math.sin(a) * self.r * 0.92 * scale * edge_wob,
+                          lip_z))
         return pts
 
     def surface_dist(self, pos):
@@ -424,7 +549,6 @@ class LilyPad3D:
         return math.hypot(dx, dy) - self.r
 
     def height_at(self, pos, t):
-        """点 pos 处的叶面高度(随波起伏), 不在叶上返回 0。"""
         if self.surface_dist(pos) < 0:
             return PAD_TOP + math.sin(t * 1.2 + self.phase) * 1.6
         return 0.0
@@ -432,119 +556,141 @@ class LilyPad3D:
     def draw(self, painter, cam, t):
         bob = math.sin(t * 1.2 + self.phase) * 1.6
         z = PAD_TOP + bob
-        base = shade((62, 126, 66), self.tone)
-        # 柔光叶影(投影在叶面下方的水面上)
+        base = shade((58, 128, 62), self.tone)
+        # 柔光叶影
         soft_shadow(painter, cam, V3(self.pos.x + 4, self.pos.y + 5, 0.25),
-                    self.r * 1.02, self.r * 0.94, 0.72, bias=-4, layer=3)
-        # 叶缘厚度：略大一圈的深色叶子垫在下面, 露出一点点边
-        flat_polygon(painter, cam, [V3(p.x + 1.8, p.y + 2.2, p.z - 0.42)
-                                    for p in self.leaf_pts(z, 1.05)],
-                     shade(base, 0.60), bias=-1.5, layer=3, aa=True)
-        dome(painter, cam, self.leaf_pts(z), base, bias=-1.0, layer=3,
-             color_top=add_light(base, 0.10), sheen=0.26, steps=5, spread=0.10)
-        flat_polygon(painter, cam, self.leaf_pts(z + 0.5, 0.90), add_light(base, 0.07),
-                     bias=0.5, layer=3, aa=True)
-        flat_polygon(painter, cam, self.leaf_pts(z + 0.9, 0.62), add_light(base, 0.13),
-                     bias=0.6, layer=3)
-        rim2 = [V3(px, py, z + 0.35) for px, py in
-                [(p.x, p.y) for p in self.leaf_pts(z, 0.995)]]
-        polyline(painter, cam, rim2 + [rim2[0]], mix(base, (196, 232, 156), 0.40), 2,
-                 layer=3)
-        # 叶脉：由叶心向叶缘放射, 越靠边越淡
-        for idx, a in enumerate(self.veins):
-            ang = self.notch + 0.75 + idx * (2 * math.pi - 1.5) / 6.7
-            mid = V3(self.pos.x + math.cos(ang) * self.r * 0.45,
-                     self.pos.y + math.sin(ang) * self.r * 0.41, z + 0.05)
-            tip = V3(self.pos.x + math.cos(ang) * self.r * 0.80,
-                     self.pos.y + math.sin(ang) * self.r * 0.73, z + 0.05)
-            segment(painter, cam, V3(self.pos.x, self.pos.y, z + 0.95), mid,
-                    mix(base, (176, 220, 140), 0.46), 2, bias=0.72, layer=3)
-            segment(painter, cam, mid, tip, mix(base, (160, 208, 128), 0.24), 1,
+                    self.r * 1.04, self.r * 0.95, 0.72, bias=-4, layer=3)
+        # 微翘铜褐叶背底边
+        flat_polygon(painter, cam,
+                     self.leaf_pts(z - 0.25, 1.022, cup=0.58),
+                     shade((106, 70, 56), self.tone), bias=-1.4, layer=3, aa=True)
+        # 主叶面（带外缘微翘 0.85 立体杯感）
+        dome(painter, cam, self.leaf_pts(z, 1.0, cup=0.85), base, bias=-1.0, layer=3,
+             color_top=add_light(base, 0.12), sheen=0.22, steps=5, spread=0.10)
+        flat_polygon(painter, cam, self.leaf_pts(z + 0.45, 0.86, cup=0.35),
+                     add_light(base, 0.08), bias=0.45, layer=3, aa=True)
+        flat_polygon(painter, cam, self.leaf_pts(z + 0.75, 0.56, cup=0.10),
+                     add_light(base, 0.14), bias=0.55, layer=3)
+        # 亮绿卷边叶缘圈
+        rim_pts = self.leaf_pts(z + 0.85, 0.995, cup=0.85)[1:]
+        polyline(painter, cam, rim_pts, mix(base, (198, 232, 152), 0.44), 2,
+                 layer=3, bias=0.65)
+        # 放射分支叶脉
+        for idx, dv in enumerate(self.veins):
+            ang = self.notch + 0.65 + idx * (math.tau - 1.3) / 7.5 + dv * 0.35
+            mid = V3(self.pos.x + math.cos(ang) * self.r * 0.46,
+                     self.pos.y + math.sin(ang) * self.r * 0.42, z + 0.28)
+            tip = V3(self.pos.x + math.cos(ang) * self.r * 0.82,
+                     self.pos.y + math.sin(ang) * self.r * 0.75, z + 0.55)
+            segment(painter, cam, V3(self.pos.x, self.pos.y, z + 0.85), mid,
+                    mix(base, (176, 222, 136), 0.48), 2, bias=0.72, layer=3)
+            segment(painter, cam, mid, tip, mix(base, (162, 210, 126), 0.28), 1,
                     bias=0.72, layer=3)
-        for (ma, md, mr, dark) in self.marks:                    # 叶面斑纹
+            # 末端 Y 型分叉细脉
+            for sgn in (-1, 1):
+                sub_a = ang + sgn * 0.22
+                sub_t = V3(self.pos.x + math.cos(sub_a) * self.r * 0.88,
+                           self.pos.y + math.sin(sub_a) * self.r * 0.81, z + 0.65)
+                segment(painter, cam, mid.lerp(tip, 0.65), sub_t,
+                        mix(base, (158, 204, 124), 0.22), 1, bias=0.72, layer=3)
+
+        for (ma, md, mr, dark) in self.marks:
             px = self.pos.x + math.cos(ma) * self.r * md
             py = self.pos.y + math.sin(ma) * self.r * 0.86 * md
-            col = mix(base, (36, 78, 40), 0.55) if dark else mix(base, (150, 206, 122), 0.45)
+            col = mix(base, (34, 76, 38), 0.52) if dark else mix(base, (148, 204, 118), 0.40)
             flat_polygon(painter, cam,
-                         [V3(px + math.cos(a) * mr, py + math.sin(a) * mr * 0.8, z + 0.12)
-                          for a in [2 * math.pi * i / 6 for i in range(6)]],
+                         [V3(px + math.cos(a) * mr, py + math.sin(a) * mr * 0.8, z + 0.25)
+                          for a in [math.tau * i / 6 for i in range(6)]],
                          col, bias=0.35, layer=3)
-        # 近岸一侧的叶缘高光：让叶子"翻"起来一点点
-        rim = []
-        for i in range(9):
-            a = self.notch + 2.2 + i * 0.24
-            rim.append(V3(self.pos.x + math.cos(a) * self.r * 0.99,
-                          self.pos.y + math.sin(a) * self.r * 0.91, z + 0.14))
-        polyline(painter, cam, rim, mix(base, (198, 232, 160), 0.34), 2, layer=3)
+
+        # 荷叶上晶莹露珠
+        for da, dd, dr in self.drops:
+            dx = self.pos.x + math.cos(da) * self.r * dd
+            dy = self.pos.y + math.sin(da) * self.r * 0.88 * dd
+            sphere(painter, cam, V3(dx, dy, z + 0.9), dr, (206, 236, 232),
+                   bias=0.78, layer=3, sheen=1.2)
+
         if self.flower:
             self._draw_flower(painter, cam, z)
 
     def _draw_flower(self, painter, cam, z):
-        """杯状荷花: 两层花瓣面片(粉尖白底) + 黄色莲蓬, 参考真实荷花照片。"""
+        """雕塑感三层立体荷花：外层绿萼片 + 粉白渐变曲面花瓣(三圈) + 金黄莲蓬与雄蕊冠。"""
         cx, cy = self.pos
-        sway = math.sin(self.phase) * 0.06
+        verts = []
+        faces = []
 
-        def petal(a, r_in, r_tip, w, z_tip, col, tip_col):
-            cta, sta = math.cos(a), math.sin(a)
-            bl = V3(cx + cta * r_in - sta * w, cy + sta * r_in + cta * w, z + 2.8)
-            br = V3(cx + cta * r_in + sta * w, cy + sta * r_in - cta * w, z + 2.8)
-            tl = V3(cx + cta * r_tip * 0.82 - sta * w * 0.55,
-                    cy + sta * r_tip * 0.82 + cta * w * 0.55, z + z_tip)
-            tr = V3(cx + cta * r_tip * 0.82 + sta * w * 0.55,
-                    cy + sta * r_tip * 0.82 - cta * w * 0.55, z + z_tip)
-            tip = V3(cx + cta * r_tip, cy + sta * r_tip, z + z_tip * 0.82)
-            flat_polygon(painter, cam, [bl, tl, tip, tr, br], col, bias=0.35, layer=3)
-            flat_polygon(painter, cam,
-                         [tl, tip, tr, V3((tl.x + tr.x) / 2, (tl.y + tr.y) / 2, z + z_tip * 0.6)],
-                         tip_col, bias=0.42, layer=3)
+        def add_petal(ang, r0, r_mid, r_tip, w_base, w_mid, z0, z_mid, z_tip,
+                      c_base, c_mid, c_tip):
+            ca, sa = math.cos(ang), math.sin(ang)
+            tx, ty = -sa, ca
+            b = len(verts)
+            verts.extend([
+                V3(cx + ca * r0 - tx * w_base * 0.5, cy + sa * r0 - ty * w_base * 0.5, z + z0),
+                V3(cx + ca * r0 + tx * w_base * 0.5, cy + sa * r0 + ty * w_base * 0.5, z + z0),
+                V3(cx + ca * r_mid - tx * w_mid * 0.65, cy + sa * r_mid - ty * w_mid * 0.65, z + z_mid + 0.4),
+                V3(cx + ca * r_mid + tx * w_mid * 0.65, cy + sa * r_mid + ty * w_mid * 0.65, z + z_mid + 0.4),
+                V3(cx + ca * r_tip, cy + sa * r_tip, z + z_tip),
+            ])
+            faces.append(((b + 0, b + 1, b + 3, b + 2), mix(c_base, c_mid, 0.55)))
+            faces.append(((b + 2, b + 3, b + 4), mix(c_mid, c_tip, 0.65)))
 
-        for i in range(7):                                    # 外层: 微微张开的花瓣
-            a = 2 * math.pi * i / 7 + self.phase + sway
-            petal(a, 2.2, 10.2, 3.0, 7.4, (236, 170, 200), (248, 202, 222))
-        for i in range(5):                                    # 内层: 立起来收成花苞
-            a = 2 * math.pi * i / 5 + self.phase * 1.3 + 0.35
-            petal(a, 1.4, 5.0, 2.6, 11.0, (248, 198, 220), (255, 228, 240))
-        sphere(painter, cam, V3(cx, cy, z + 9.4), 2.2, (250, 214, 196), bias=0.45,
-               layer=3, sheen=0.5)
+        # 底层 5 片嫩绿花萼
+        for i in range(5):
+            a = math.tau * i / 5 + self.phase
+            add_petal(a, 1.8, 6.2, 9.2, 2.8, 3.2, 1.4, 2.2, 1.8,
+                      (78, 128, 60), (96, 146, 72), (124, 162, 88))
+        # 外层 7 片舒展大花瓣(乳白基→柔粉尖)
+        for i in range(7):
+            a = math.tau * i / 7 + self.phase + 0.2
+            add_petal(a, 2.0, 7.2, 11.4, 3.2, 4.2, 2.0, 5.2, 7.6,
+                      (252, 236, 240), (244, 186, 210), (234, 134, 174))
+        # 中层 6 片微翘花瓣(柔粉→艳粉尖)
+        for i in range(6):
+            a = math.tau * i / 6 + self.phase * 1.3 + 0.55
+            add_petal(a, 1.6, 5.4, 8.6, 2.8, 3.6, 2.8, 7.0, 10.6,
+                      (254, 226, 236), (246, 170, 202), (232, 114, 164))
+        # 内层 4 片半抱花苞瓣
+        for i in range(4):
+            a = math.tau * i / 4 + self.phase * 0.7 + 0.9
+            add_petal(a, 1.1, 3.4, 5.2, 2.2, 2.8, 3.6, 8.6, 12.2,
+                      (255, 238, 244), (250, 192, 218), (240, 144, 184))
+
+        draw_mesh(painter, cam, verts, faces, layer=3, bias=0.40, cull=False,
+                  spec=0.14, rim=0.12)
+
+        # 金黄莲蓬与一圈雄蕊
+        pod_z = z + 8.6
+        sphere(painter, cam, V3(cx, cy, pod_z), 2.5, (236, 200, 92),
+               bias=0.52, layer=3, sheen=0.4)
+        for i in range(6):
+            sa = math.tau * i / 6 + self.phase
+            sphere(painter, cam, V3(cx + math.cos(sa) * 1.3, cy + math.sin(sa) * 1.3, pod_z + 1.4),
+                   0.42, (124, 92, 34), bias=0.58, layer=3, sheen=0.1)
+        for i in range(12):
+            sa = math.tau * i / 12 + self.phase * 0.5
+            sphere(painter, cam, V3(cx + math.cos(sa) * 2.9, cy + math.sin(sa) * 2.9, pod_z + 0.4),
+                   0.55, (252, 218, 86), bias=0.55, layer=3, sheen=0.3)
 
 
 class FoodCrumb:
-    """荷叶上的食饵碎屑：果蝇的觅食目标，被啃食后缩小，2.5~4 秒后长回来。
+    """荷叶上的成熟果肉食饵碎屑：光泽琥珀莓果粒，被啃食后缩小，2.5~4 秒后长回来。"""
 
-    一块碎屑同一时刻只容 1 只果蝇进食（CAPACITY=1）——这是"抢食"的物理约束：
-    认领/在途的果蝇会把后来者挤到别的荷叶上去, 或者让它在上面盘旋等位。
-    """
-
-    CAPACITY = 1                       # 同时能站几只果蝇
+    CAPACITY = 1
 
     def __init__(self, pad, side=None):
         self.pad = pad
         self.amount = 0.0
         self.timer = random.uniform(0.5, 3.0)
         self.offset = pygame.math.Vector2(0, 0)
-        self.claims = 0                # 已认领(把它当目标)的果蝇数
-        self.feeders = 0               # 正在这块碎屑上进食的果蝇数
-        # 在途认领者名单, 每帧由 Game.simulate 重建: [(距离, 果蝇id, 是否进食)]
+        self.claims = 0
+        self.feeders = 0
         self.waiters = []
-        # 在座进食者登记: 帧首按 eating_now 重建, 帧内由开吃闸门实时增删——
-        # feeders 统计是帧首快照, 同帧先后落地的两只会都看到"0人占座",
-        # 只有这个集合能在同一帧内仲裁出唯一入座者
         self.seated = set()
-        self.side = side               # 同片荷叶上的第几块(0/1): 重生在对侧半边
+        self.side = side
         self.seed_off = random.uniform(0, 6.28)
         self.respawn()
 
     def seats_for(self, dist):
-        """从 dist 处看这块碎屑还剩几个空位 = 容量 − 正在进食 − 比我更近的在途者。
-
-        规则是"最近者得座": 只统计严格比我更近的认领者, 距离并列表外者按先到
-        先得(同一帧里谁都看谁不顺眼的情况由进食闸门的粘性兜底)。
-        曾经的两个坑:
-          · 只按"认领数"判满 → 两只互相认领就都以为没位置, 全在天上排队
-            (容量=1 时只要两只同时等位就互相锁死, 谁也不落);
-          · 只按"正在进食"判满 → 同时到达的两只会一起落下去, 超出容量。
-        "最近者得座"对任意容量都给出唯一的落座者, 两类问题都不存在。
-        """
         closer = sum(1 for (d, _fid, eating) in self.waiters if not eating and d < dist)
         return max(0, self.CAPACITY - self.feeders - closer)
 
@@ -554,8 +700,6 @@ class FoodCrumb:
 
     def respawn(self):
         self.amount = 6.0
-        # 有荷花的荷叶: 食饵放远一点, 不和花瓣/落下的果蝇挤在一起;
-        # 同片荷叶的第二块固定在对侧半边, 两块碎屑不会叠在一起
         if self.side is None:
             a = random.uniform(0, math.tau)
         else:
@@ -567,7 +711,7 @@ class FoodCrumb:
     def bite(self, dt):
         self.amount = max(0.0, self.amount - dt * 0.8)
         if self.amount <= 0:
-            self.timer = random.uniform(2.5, 4.0)       # 吃完很快长回来(整池周转的节奏)
+            self.timer = random.uniform(2.5, 4.0)
             return True
         return False
 
@@ -577,22 +721,23 @@ class FoodCrumb:
     def draw(self, painter, cam, t):
         if self.amount <= 0:
             return
-        # 画进生物层(4)而不是荷叶层(3): 层内按视深排序, 食饵落在荷叶远侧时
-        # 视深比整片叶面的平均深度大, 会被叶面整个盖住(以前单食饵随机摆放
-        # 时隐时现, 双食饵后必有一块消失)。生物层整层在荷叶之后, 一劳永逸;
-        # 和站在旁边/后面的果蝇同层按深度互相遮挡, 依然正确。
         s = 0.45 + 0.55 * self.amount / 6.0
-        k = 1.45                                    # 食饵随果蝇体型同步放大
+        k = 1.45
         cx, cy = self.pos()
-        soft_shadow(painter, cam, V3(cx + 1, cy + 1, PAD_TOP + 0.9), 5.0 * k * s,
-                    3.6 * k * s, 0.55, bias=0.05, layer=Painter.MAIN)
-        grains = ((0, 0, 2.3, (162, 116, 68)), (3, 2, 1.9, (146, 100, 58)),
-                  (-3, 1.5, 1.8, (172, 128, 78)), (1, -3, 1.7, (154, 108, 62)))
+        soft_shadow(painter, cam, V3(cx + 1.2, cy + 1.2, PAD_TOP + 0.8), 5.2 * k * s,
+                    3.8 * k * s, 0.58, bias=0.05, layer=Painter.MAIN)
+        grains = (
+            (0.0, 0.0, 2.35, (192, 118, 52)),
+            (2.8, 1.8, 1.85, (176, 98, 44)),
+            (-2.8, 1.4, 1.80, (206, 138, 62)),
+            (0.9, -2.7, 1.68, (184, 108, 48)),
+            (-1.2, -1.3, 1.30, (226, 166, 86)),
+        )
         for dx, dy, rr, col in grains:
-            sphere(painter, cam, V3(cx + dx * k * s, cy + dy * k * s, PAD_TOP + 1.2),
-                   rr * k * s, col, bias=0.2, layer=Painter.MAIN)
-        sphere(painter, cam, V3(cx - 1.5 * k * s, cy - 1.5 * k * s, PAD_TOP + 2.1),
-               1.2 * k * s, (214, 170, 116), bias=0.25, layer=Painter.MAIN)
+            sphere(painter, cam, V3(cx + dx * k * s, cy + dy * k * s, PAD_TOP + 1.3),
+                   rr * k * s, col, bias=0.22, layer=Painter.MAIN, sheen=0.85)
+        sphere(painter, cam, V3(cx - 0.8 * k * s, cy - 0.8 * k * s, PAD_TOP + 2.4),
+               0.85 * k * s, (250, 224, 180), bias=0.28, layer=Painter.MAIN, sheen=0.0)
 
 
 def make_pads(n=6):
@@ -606,8 +751,8 @@ def make_pads(n=6):
     return pads
 
 
-def make_duckweed(n=14):
-    """浮萍: 一簇簇的小圆叶漂在水面(参考真实池塘照片), 只落在水线以内。"""
+def make_duckweed(n=16):
+    """浮萍：三叶簇生漂在水面，只落在水线以内。"""
     clusters = []
     for _ in range(n):
         for _try in range(24):
@@ -617,8 +762,9 @@ def make_duckweed(n=14):
                 break
         else:
             continue
-        dots = [(random.uniform(-4.5, 4.5), random.uniform(-4.5, 4.5),
-                 random.uniform(0.9, 2.0), random.uniform(0, math.tau)) for _ in range(random.randint(3, 6))]
+        dots = [(random.uniform(-4.8, 4.8), random.uniform(-4.8, 4.8),
+                 random.uniform(1.0, 2.2), random.uniform(0, math.tau))
+                for _ in range(random.randint(4, 7))]
         clusters.append({"x": x, "y": y, "dots": dots, "phase": random.uniform(0, math.tau)})
     return clusters
 
@@ -628,219 +774,330 @@ def draw_duckweed(painter, cam, t, clusters):
         drift = math.sin(t * 0.22 + cl["phase"]) * 3.0
         for dx, dy, r, rot in cl["dots"]:
             px, py = cl["x"] + dx + drift, cl["y"] + dy
-            top = (120, 186, 90) if (dx + dy) > 0 else (98, 164, 78)
+            top = (126, 192, 92) if (dx + dy) > 0 else (98, 166, 78)
             flat_polygon(painter, cam,
                          [V3(px + math.cos(rot + a) * r * 1.15,
                              py + math.sin(rot + a) * r * 0.95, 0.18)
-                          for a in [2 * math.pi * i / 7 for i in range(7)]],
-                         shade(top, 0.72), bias=-0.2, layer=1)
+                          for a in [math.tau * i / 7 for i in range(7)]],
+                         shade(top, 0.68), bias=-0.2, layer=1)
             flat_polygon(painter, cam,
-                         [V3(px + math.cos(rot + a) * r, py + math.sin(rot + a) * r * 0.85, 0.26)
-                          for a in [2 * math.pi * i / 7 for i in range(7)]],
+                         [V3(px + math.cos(rot + a) * r, py + math.sin(rot + a) * r * 0.85, 0.28)
+                          for a in [math.tau * i / 7 for i in range(7)]],
                          top, bias=0.2, layer=1)
 
 
+# ---------------------------------------------------------------- 岸边布景：苔藓巨岩、分层灌木、摇曳芦苇与野花
 def make_bank_props():
-    """岸边一次性布景：岩石、草丛、芦苇香蒲、灌木丛、沙面卵石。"""
-    rng = random.Random(20)
-    rocks, grass, reeds, bushes, pebbles = [], [], [], [], []
-    for x in range(-560, 561, 95):                        # 远岸岩石与灌木
-        rocks.append((x + rng.uniform(-24, 24), POND_H2 - 4, rng.uniform(6, 13),
-                      rng.choice(((158, 150, 132), (140, 134, 122), (170, 160, 138)))))
-    for x in range(-520, 521, 78):
-        bushes.append((x + rng.uniform(-24, 24), POND_H2 + 28 + rng.uniform(-14, 22),
-                       rng.uniform(30, 60), rng.choice(((74, 110, 60), (86, 122, 66), (66, 100, 56)))))
-    for y in range(-240, 241, 130):                       # 两岸各几丛
-        bushes.append((-(POND_W2 + 40), y, rng.uniform(26, 42), (78, 114, 62)))
-        bushes.append((POND_W2 + 40, y + 60, rng.uniform(26, 42), (70, 106, 58)))
-        rocks.append((-(POND_W2 - 4), y, rng.uniform(6, 11), (152, 146, 130)))
-        rocks.append((POND_W2 - 4, y + 50, rng.uniform(6, 11), (162, 154, 136)))
-    for x in range(-590, 591, 22):                        # 远岸芦苇（密）
-        reeds.append((x + rng.uniform(-8, 8), POND_H2 + 3 + rng.uniform(-3, 5),
-                      rng.uniform(52, 104), rng.random() < 0.30, rng.uniform(0, math.tau)))
-    for y in range(-300, 301, 52):                        # 两侧较密
-        reeds.append((-(POND_W2 - 8) + rng.uniform(-5, 5), y, rng.uniform(46, 84),
-                      rng.random() < 0.35, rng.uniform(0, math.tau)))
-        reeds.append((POND_W2 - 8 + rng.uniform(-5, 5), y + 26, rng.uniform(46, 84),
-                      rng.random() < 0.35, rng.uniform(0, math.tau)))
-    for _ in range(110):                                  # 草丛
-        edge = rng.randrange(3)
-        if edge == 0:
-            pos = (rng.uniform(-POND_W2, POND_W2), POND_H2 - 2)
-        elif edge == 1:
-            pos = (-(POND_W2 - 2), rng.uniform(-POND_H2, POND_H2))
-        else:
-            pos = (POND_W2 - 2, rng.uniform(-POND_H2, POND_H2))
-        grass.append((pos, rng.uniform(12, 24), rng.uniform(0, math.tau)))
-    rim = 44
-    for _ in range(64):                                   # 岸顶散落的卵石(沙面纹理)
-        side = rng.randrange(4)
-        if side == 0:
-            pebbles.append((rng.uniform(-POND_W2 - rim, POND_W2 + rim),
-                            POND_H2 + rng.uniform(2, rim - 4), rng.uniform(1.4, 3.4)))
-        elif side == 1:
-            pebbles.append((rng.uniform(-POND_W2 - rim, POND_W2 + rim),
-                            -POND_H2 - rng.uniform(2, rim - 4), rng.uniform(1.4, 3.4)))
-        elif side == 2:
-            pebbles.append((-(POND_W2 + rng.uniform(2, rim - 4)),
-                            rng.uniform(-POND_H2, POND_H2), rng.uniform(1.4, 3.4)))
-        else:
-            pebbles.append((POND_W2 + rng.uniform(2, rim - 4),
-                            rng.uniform(-POND_H2, POND_H2), rng.uniform(1.4, 3.4)))
+    """沿有机岸线轮廓自然簇生摆放苔岩、卵石、灌木丛、芦苇香蒲与岸草。"""
+    rng = random.Random(24)
+    frame = _shore_frame()
+    n_f = len(frame)
+    rocks, grass, reeds, bushes, pebbles, flowers = [], [], [], [], [], []
+
+    def shore_pt(idx, off):
+        x, y, ox, oy, _ = frame[idx % n_f]
+        return x + ox * off, y + oy * off
+
+    # 1. 岸线苔藓巨岩（顺着有机水湾散布，北/东/西岸多，南岸稀疏不挡视角）
+    for i in range(0, n_f, 4):
+        x, y, ox, oy, s = frame[i]
+        is_south = y < -POND_H2 + 70 and abs(x) < POND_W2 - 90
+        if is_south and rng.random() < 0.72:
+            continue
+        if rng.random() < 0.35:
+            continue
+        off = rng.uniform(12.0, 26.0)
+        rx, ry = shore_pt(i, off)
+        rr = rng.uniform(9.0, 17.0)
+        rcol = rng.choice(((136, 134, 122), (148, 142, 128), (124, 126, 118)))
+        rocks.append((rx, ry, rr, rcol, rng.uniform(0, 100.0)))
+
+    # 2. 岸坡背后分层灌木丛（自然成丛簇生，远岸茂密、近岸南侧低矮留视野）
+    for i in range(1, n_f, 4):
+        x, y, ox, oy, s = frame[i]
+        is_south = y < -POND_H2 + 80 and abs(x) < POND_W2 - 60
+        if is_south:
+            continue
+        if rng.random() < 0.22:
+            continue
+        off = rng.uniform(56.0, 96.0)
+        bx, by = shore_pt(i, off)
+        br = rng.uniform(28.0, 54.0)
+        bc = rng.choice(((64, 108, 52), (76, 120, 58), (58, 98, 48)))
+        bushes.append((bx, by, br, bc, rng.uniform(0, 100.0)))
+
+    # 3. 芦苇与香蒲（沿水湾成丛分布，南岸仅角落留几丛）
+    for i in range(0, n_f, 2):
+        x, y, ox, oy, s = frame[i]
+        is_south = y < -POND_H2 + 65 and abs(x) < POND_W2 - 110
+        if is_south:
+            continue
+        clump = 0.5 + 0.5 * math.sin(s * math.tau * 7 + 0.4)
+        if rng.random() > (0.45 + 0.50 * clump):
+            continue
+        count = 2 if clump > 0.65 else 1
+        for _ in range(count):
+            off = rng.uniform(16.0, 38.0)
+            rx, ry = shore_pt(i, off)
+            rx += rng.uniform(-6, 6)
+            ry += rng.uniform(-6, 6)
+            reeds.append((rx, ry, rng.uniform(52, 98), rng.random() < 0.34,
+                          rng.random() < 0.25, rng.uniform(0, math.tau)))
+
+    # 4. 岸草丛
+    for _ in range(75):
+        idx = rng.randrange(n_f)
+        x, y, ox, oy, _ = frame[idx]
+        if y < -POND_H2 + 65 and abs(x) < POND_W2 - 100 and rng.random() < 0.7:
+            continue
+        off = rng.uniform(22.0, 56.0)
+        gx, gy = shore_pt(idx, off)
+        grass.append(((gx + rng.uniform(-8, 8), gy + rng.uniform(-8, 8)),
+                      rng.uniform(11, 22), rng.uniform(0, math.tau)))
+
+    # 5. 湿沙滩卵石
+    for _ in range(85):
+        idx = rng.randrange(n_f)
+        off = rng.uniform(5.0, 30.0)
+        px, py = shore_pt(idx, off)
+        pebbles.append((px + rng.uniform(-5, 5), py + rng.uniform(-5, 5),
+                        rng.uniform(1.4, 3.2),
+                        rng.choice(((174, 162, 140), (144, 136, 120), (192, 180, 154)))))
+
+    # 6. 岸边野花点缀
+    for _ in range(48):
+        idx = rng.randrange(n_f)
+        x, y, _, _, _ = frame[idx]
+        if y < -POND_H2 + 70 and abs(x) < POND_W2 - 100:
+            continue
+        off = rng.uniform(44.0, 140.0)
+        fx, fy = shore_pt(idx, off)
+        flowers.append((fx + rng.uniform(-12, 12), fy + rng.uniform(-12, 12),
+                        rng.choice(((250, 246, 226), (252, 218, 92), (222, 198, 244)))))
+
     return {"rocks": rocks, "grass": grass, "reeds": reeds, "bushes": bushes,
-            "pebbles": pebbles}
+            "pebbles": pebbles, "flowers": flowers}
 
 
-def _sand_color(x, z):
-    f = clamp(z / BANK_H, 0.0, 1.0)
-    base = mix(SAND_WET, SAND, clamp(f * 1.5, 0, 1))
-    base = mix(base, SAND_TOP, clamp((f - 0.6) * 2.2, 0, 1))
-    grain = (_hash01(x // 18, z // 6, 7) - 0.5) * 0.10
-    return mix(base, (255, 250, 240) if grain > 0 else (110, 92, 66), abs(grain))
+def _terrain_height_at(px, py):
+    """估算岸边点 (px, py) 的近似地形高度(让石/灌木/草稳稳落地)。"""
+    d_in = min(POND_W2 - abs(px), POND_H2 - abs(py))
+    if d_in > -15:
+        return clamp((-d_in) * 0.35 + 3.0, 1.5, BANK_H + 1.0)
+    return BANK_H + 1.2
+
+
+def _draw_mossy_rock(painter, cam, rx, ry, rr, rcol, seed, z_base):
+    """用 SoftZCanvas 雕刻单块或双拼苔藓河石：花岗岩麻点 + 顶面天鹅绒青苔。"""
+    soft_shadow(painter, cam, V3(rx + rr * 0.40, ry + rr * 0.32, z_base + 0.3),
+                rr * 1.15, rr * 0.85, 0.62, bias=-0.4, layer=Painter.BANK)
+
+    canvas = SoftZCanvas(cam, V3(rx, ry, z_base), V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1),
+                         scale=1.0, bound_r=rr * 1.9, max_res=72, ss_small=1.3)
+    if not canvas.active:
+        return
+    ang = seed * 1.37
+    ca, sa = math.cos(ang), math.sin(ang)
+    rot = ((ca, -sa, 0.0), (sa, ca, 0.0), (0.0, 0.0, 1.0))
+    canvas.add_ellipsoid((0.0, 0.0, rr * 0.25), (rr * 1.08, rr * 0.84, rr * 0.62),
+                         rot_mat=rot, col=rcol, spec=0.14, mat=0, blend=0.0)
+    canvas.add_ellipsoid((rr * 0.42 * ca, rr * 0.42 * sa, rr * 0.14),
+                         (rr * 0.62, rr * 0.56, rr * 0.44),
+                         col=shade(rcol, 0.92), spec=0.14, mat=0, blend=rr * 0.32)
+
+    base_c = np.array(rcol, np.float32)
+    moss_c = np.array((86, 128, 54), np.float32)
+    wet_c = np.array(shade(rcol, 0.55), np.float32)
+
+    def rock_shade(p, n, mat, col, spec, ao):
+        px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+        nz = n[:, 2]
+        # 岩石麻点微凸纹理
+        grain = np.sin(px * 0.8 + seed) * np.cos(py * 0.9 - seed) + 0.5 * np.sin(pz * 1.6)
+        n[:, 0] += 0.10 * np.cos(px * 1.1 + py * 0.7)
+        n[:, 1] += 0.10 * np.sin(py * 1.2 - px * 0.6)
+        rc = base_c * (1.0 + 0.10 * grain)[:, None]
+
+        # 顶面青苔盖
+        moss_n = nz + 0.14 * np.sin(px * 0.5 + seed) * np.cos(py * 0.5)
+        mf = np.clip((moss_n - 0.50) / 0.24, 0.0, 1.0) * np.clip((pz - rr * 0.18) / (rr * 0.30), 0.0, 1.0)
+        rc = rc * (1.0 - 0.85 * mf)[:, None] + moss_c * (0.85 * mf)[:, None]
+
+        # 底部湿润深色边
+        wf = np.clip((rr * 0.18 - pz) / (rr * 0.25), 0.0, 1.0)
+        rc = rc * (1.0 - 0.5 * wf)[:, None] + wet_c * (0.5 * wf)[:, None]
+        col[:] = rc
+        spec[:] = np.where(mf > 0.4, 0.05, 0.14)
+
+    canvas.finish(painter, layer=Painter.BANK, bias=-0.2, shade_fn=rock_shade,
+                  sss=0.0, rim=0.05, shininess=12.0)
+
+
+def _draw_sculpted_bush(painter, cam, bx, by, br, bc, seed, z_base):
+    """用 SoftZCanvas 雕刻多层次丰盈灌木丛：内部深荫 + 凹凸叶冠微纹理 + 阳光嫩梢。"""
+    if br > 34:
+        soft_shadow(painter, cam, V3(bx + br * 0.35, by + br * 0.28, z_base + 0.4),
+                    br * 1.05, br * 0.78, 0.58, bias=-0.4, layer=Painter.BANK)
+
+    canvas = SoftZCanvas(cam, V3(bx, by, z_base), V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1),
+                         scale=1.0, bound_r=br * 1.65, max_res=86, ss_small=1.2)
+    if not canvas.active:
+        return
+
+    # 8 团不规则叶簇融合成有机的自然灌木冠
+    puffs = (
+        (0.0,   0.0,   0.52, 0.78, 0.72, 0.64),
+        (0.45,  0.18,  0.40, 0.52, 0.48, 0.44),
+        (-0.46, -0.16, 0.36, 0.50, 0.46, 0.42),
+        (0.12,  -0.46, 0.38, 0.48, 0.48, 0.42),
+        (-0.18, 0.46,  0.44, 0.48, 0.46, 0.44),
+        (0.24,  0.22,  0.76, 0.44, 0.42, 0.38),
+        (-0.22, -0.14, 0.72, 0.42, 0.40, 0.36),
+    )
+    for idx, (dx, dy, dz, rxk, ryk, rzk) in enumerate(puffs):
+        ang = seed * 1.7 + idx * 1.1
+        jit = 0.88 + 0.22 * math.sin(ang)
+        canvas.add_ellipsoid((dx * br, dy * br, dz * br * 0.85),
+                             (br * rxk * jit, br * ryk * jit, br * rzk * jit),
+                             col=bc, spec=0.06, mat=0,
+                             blend=0.0 if idx == 0 else br * 0.20,
+                             ao_crease=0.28)
+
+    base_c = np.array(bc, np.float32)
+    dark_c = np.array(shade(bc, 0.46), np.float32)
+    tip_c = np.array(add_light(bc, 0.26), np.float32)
+
+    def bush_shade(p, n, mat, col, spec, ao):
+        px, py, pz = p[:, 0], p[:, 1], p[:, 2]
+        # 高频树叶团簇微凹凸，打破光滑球面感
+        f1 = np.sin(px * 0.36 + seed) * np.cos(py * 0.36 - seed)
+        f2 = np.sin(pz * 0.44 + px * 0.25)
+        n[:, 0] += 0.24 * np.cos(px * 0.42 + py * 0.30 + seed)
+        n[:, 1] += 0.24 * np.sin(py * 0.42 - pz * 0.32)
+        n[:, 2] += 0.16 * f1
+
+        leaf_noise = 0.5 + 0.5 * (0.6 * f1 + 0.4 * f2)
+        top_f = np.clip((pz / max(1.0, br) - 0.25) / 0.80, 0.0, 1.0)
+        bcol = dark_c * (1.0 - top_f)[:, None] + base_c * top_f[:, None]
+        tip_f = np.clip((leaf_noise * 0.65 + top_f * 0.45) - 0.48, 0.0, 1.0) * 1.4
+        bcol = bcol * (1.0 - np.clip(tip_f, 0.0, 0.75))[:, None] \
+            + tip_c * np.clip(tip_f, 0.0, 0.75)[:, None]
+        col[:] = bcol
+        spec[:] = 0.05
+
+    canvas.finish(painter, layer=Painter.BANK, bias=-0.2, shade_fn=bush_shade,
+                  sss=0.08, rim=0.04, shininess=10.0)
 
 
 def draw_banks(painter, cam, t, props):
-    """四面沙岸堤壁 + 岸顶 + 岩石/草丛/芦苇/灌木。"""
+    """完整绘制岸坡地形、静态苔岩灌木与摇曳植物。"""
     draw_bank_base(painter, cam, props)
     draw_bank_plants(painter, cam, t, props)
 
 
 def draw_bank_base(painter, cam, props):
-    """岸上不随时间变化的部分：堤壁、草地、卵石、岩石、灌木。
+    """静态岸坡地形网格 + 卵石 + 苔岩 + 灌木 + 野花（由主循环离线缓存）。"""
+    rings = _get_terrain_rings()
+    n_seg = len(rings[0])
+    # 把 Ring 1 → Ring 7 拼成一个整体 3D 地形网格
+    verts = []
+    for r in rings[1:]:
+        for p, _ in r:
+            verts.append(p)
+    faces = []
+    for r_idx in range(len(rings) - 2):
+        base0 = r_idx * n_seg
+        base1 = (r_idx + 1) * n_seg
+        ra = rings[r_idx + 1]
+        rb = rings[r_idx + 2]
+        for i in range(n_seg):
+            i1 = (i + 1) % n_seg
+            col = mix(ra[i][1], rb[i][1], 0.5)
+            faces.append(((base0 + i, base0 + i1, base1 + i1, base1 + i), col))
+    draw_mesh(painter, cam, verts, faces, layer=Painter.BANK, cull=False,
+              spec=0.03, rim=0.0)
 
-    这部分只跟机位有关，主循环会把它缓存成一张离屏贴图，机位不动时直接 blit。
-    """
-    pw, ph, h = POND_W2, POND_H2, BANK_H
-    seg = 8
-    walls = []
-    for i in range(seg):
-        x0, x1 = -pw + 2 * pw * i / seg, -pw + 2 * pw * (i + 1) / seg
-        y0, y1 = -ph + 2 * ph * i / seg, -ph + 2 * ph * (i + 1) / seg
-        walls.append(([V3(x0, ph, 0), V3(x1, ph, 0), V3(x1, ph, h), V3(x0, ph, h)],
-                      (x0 + x1) / 2, "y+"))
-        walls.append(([V3(x0, -ph, 0), V3(x1, -ph, 0), V3(x1, -ph, h), V3(x0, -ph, h)],
-                      (x0 + x1) / 2, "y-"))
-        walls.append(([V3(-pw, y0, 0), V3(-pw, y1, 0), V3(-pw, y1, h), V3(-pw, y0, h)],
-                      (y0 + y1) / 2, "x-"))
-        walls.append(([V3(pw, y0, 0), V3(pw, y1, 0), V3(pw, y1, h), V3(pw, y0, h)],
-                      (y0 + y1) / 2, "x+"))
-    # 立面: 由湿到干的高度渐变(分 4 条带, 颜色连续不出现方块接缝)
-    for pts, coord, side in walls:
-        for k in range(4):
-            z0, z1 = h * k / 4, h * (k + 1) / 4
-            band = []
-            for p in pts:
-                band.append(V3(p.x, p.y, clamp(p.z, z0, z1)))
-            x_ref = coord if side[0] == "x" else abs(coord)
-            col = _sand_color(x_ref, (z0 + z1) / 2)
-            if side[1] == "+":                            # 南壁受光更多
-                col = add_light(col, 0.05)
-            else:
-                col = shade(col, 0.97)
-            flat_polygon(painter, cam, band, col, layer=3)
-    rim = 44
-    for pts in ([V3(-pw - rim, ph, h + 0.3), V3(pw + rim, ph, h + 0.3),
-                 V3(pw + rim, ph + rim, h + 0.3), V3(-pw - rim, ph + rim, h + 0.3)],
-                [V3(-pw - rim, -ph, h + 0.3), V3(pw + rim, -ph, h + 0.3),
-                 V3(pw + rim, -ph - rim, h + 0.3), V3(-pw - rim, -ph - rim, h + 0.3)],
-                [V3(-pw, -ph, h + 0.3), V3(-pw, ph, h + 0.3),
-                 V3(-pw - rim, ph + rim, h + 0.3), V3(-pw - rim, -ph - rim, h + 0.3)],
-                [V3(pw, -ph, h + 0.3), V3(pw, ph, h + 0.3),
-                 V3(pw + rim, ph + rim, h + 0.3), V3(pw + rim, -ph - rim, h + 0.3)]):
-        flat_polygon(painter, cam, pts, _sand_color(0, BANK_H * 0.9), layer=3)
-    # 塘外草地: 铺满远方, 镜头低角度时不再露出虚空
-    FAR = 2600
-    for near, far, side in ((ph + rim, FAR, "n"), (-FAR, -ph - rim, "s"),
-                            (-FAR, pw * -1 - rim, "w"), (pw + rim, FAR, "e")):
-        steps = 6
-        for i in range(steps):                         # 由近及远的雾化渐变草地
-            f0, f1 = i / steps, (i + 1) / steps
-            col = mix(MEADOW, (132, 156, 116), f0 ** 1.15 * 0.55)
-            if side in ("n", "s"):
-                a0 = near + (far - near) * f0
-                a1 = near + (far - near) * f1
-                pts = ([V3(-FAR, a0, h - 0.5), V3(FAR, a0, h - 0.5),
-                        V3(FAR, a1, h - 0.5), V3(-FAR, a1, h - 0.5)] if side == "n" else
-                       [V3(-FAR, a1, h - 0.5), V3(FAR, a1, h - 0.5),
-                        V3(FAR, a0, h - 0.5), V3(-FAR, a0, h - 0.5)])
-            else:
-                a0 = near + (far - near) * f0
-                a1 = near + (far - near) * f1
-                lo, hi = -ph - rim, ph + rim
-                pts = ([V3(a0, lo, h - 0.5), V3(a1, lo, h - 0.5),
-                        V3(a1, hi, h - 0.5), V3(a0, hi, h - 0.5)] if side == "w" else
-                       [V3(a1, lo, h - 0.5), V3(a0, lo, h - 0.5),
-                        V3(a0, hi, h - 0.5), V3(a1, hi, h - 0.5)])
-            flat_polygon(painter, cam, pts, col, layer=3)
-    for k in range(46):                                # 草地上零散的深色草丛
+    # 草地零星苔斑与阴影窝（贴地放置在近中景草坪上，绝不飘到天边）
+    for k in range(36):
         a = _hash01(k, 3, 21) * math.tau
-        d = 120 + 1500 * _hash01(k, 4, 22)
-        tx, ty = math.cos(a) * d, math.sin(a) * d
-        if abs(tx) < pw + 30 and abs(ty) < ph + 30:
+        d = 460 + 520 * _hash01(k, 4, 22)
+        tx, ty = math.cos(a) * d * 1.3, math.sin(a) * d * 0.85
+        if abs(tx) < POND_W2 + 90 and abs(ty) < POND_H2 + 90:
             continue
-        r = 12 + 26 * _hash01(k, 5, 23)
+        r = 16 + 26 * _hash01(k, 5, 23)
         flat_polygon(painter, cam,
-                     [V3(tx + math.cos(a2) * r, ty + math.sin(a2) * r * 0.7, h - 0.4)
-                      for a2 in [2 * math.pi * i / 7 for i in range(7)]],
-                     mix(MEADOW, (44, 72, 40), 0.45), layer=3)
-    for (px, py, pr) in props["pebbles"]:                 # 沙面卵石
-        sphere(painter, cam, V3(px, py, h + 0.35), pr, (196, 182, 156), layer=3)
-    for (rx, ry, rr, rcol) in props["rocks"]:             # 岩石
-        soft_shadow(painter, cam, V3(rx + rr * 0.35, ry + rr * 0.30, h + 0.4),
-                    rr * 0.95, rr * 0.62, 0.62, bias=-0.4, layer=3)
-        sphere(painter, cam, V3(rx, ry, h + rr * 0.22), rr, rcol, layer=3, sheen=0.45)
-        for k in range(2):                                # 岩面斑点
-            a = 1.1 + k * 2.0
-            sphere(painter, cam,
-                   V3(rx + math.cos(a) * rr * 0.42, ry + math.sin(a) * rr * 0.30,
-                      h + rr * 0.25), rr * 0.16, shade(rcol, 0.82), bias=0.2, layer=3)
-    for (bx, by, br, bc) in props["bushes"]:              # 灌木丛（主球 + 次球簇）
-        if br > 42:
-            soft_shadow(painter, cam, V3(bx + br * 0.3, by + br * 0.25, h + 0.4),
-                        br * 0.88, br * 0.58, 0.58, bias=-0.4, layer=3)
-        blobs = ((0.0, 0.0, 1.0, 0.0), (0.55, 0.15, 0.58, 0.10),
-                 (-0.5, -0.16, 0.5, -0.06), (0.12, -0.5, 0.46, 0.06))
-        for dx, dy, k, lift in blobs:
-            col = mix(bc, (18, 34, 20), 0.14) if lift < 0 else add_light(bc, 0.07 * k)
-            sphere(painter, cam,
-                   V3(bx + dx * br, by + dy * br, h + br * (0.72 + lift)),
-                   br * k, col, layer=3, sheen=0.35)
-        for k in range(2):                                # 叶簇纹理
-            a = 0.7 + k * 1.26
-            sphere(painter, cam,
-                   V3(bx + math.cos(a) * br * 0.62, by + math.sin(a) * br * 0.5,
-                      h + br * (0.85 + 0.08 * math.sin(a))),
-                   br * 0.17, add_light(bc, 0.16), bias=0.3, layer=3, sheen=0.4)
+                     [V3(tx + math.cos(a2) * r, ty + math.sin(a2) * r * 0.72, BANK_H + 1.5)
+                      for a2 in [math.tau * i / 8 for i in range(8)]],
+                     mix(MEADOW, (52, 84, 42), 0.40), layer=Painter.BANK)
+
+    # 沙滩平滑卵石
+    for (px, py, pr, pcol) in props["pebbles"]:
+        pz = _terrain_height_at(px, py)
+        sphere(painter, cam, V3(px, py, pz + pr * 0.2), pr, pcol, layer=Painter.BANK, sheen=0.25)
+
+    # 岸边野花
+    for (fx, fy, fcol) in props["flowers"]:
+        fz = BANK_H + 1.8
+        sphere(painter, cam, V3(fx, fy, fz), 1.9, fcol, layer=Painter.BANK, sheen=0.1)
+
+    # 雕塑苔藓巨岩
+    for (rx, ry, rr, rcol, rseed) in props["rocks"]:
+        rz = _terrain_height_at(rx, ry)
+        _draw_mossy_rock(painter, cam, rx, ry, rr, rcol, rseed, rz)
+
+    # 分层蓬松灌木丛
+    for (bx, by, br, bc, bseed) in props["bushes"]:
+        _draw_sculpted_bush(painter, cam, bx, by, br, bc, bseed, BANK_H + 1.0)
 
 
 def draw_bank_plants(painter, cam, t, props):
-    """会随风摆动的部分：草丛与芦苇香蒲（每帧实时画）。"""
-    h = BANK_H
-    for (gx, gy), gh, gph in props["grass"]:              # 草丛: 三片锥形叶, 随相位摆动
-        for k in range(3):
-            a = gph + k * 0.42 - 0.84
-            lean = 0.45 + 0.35 * math.sin(t * 0.6 + gph + k)
-            mid = V3(gx + math.cos(a) * 3.4 * lean, gy + math.sin(a) * 3.4 * lean,
-                     h + gh * 0.55)
-            tip = V3(gx + math.cos(a) * 5.6 * lean, gy + math.sin(a) * 5.6 * lean, h + gh)
-            base_c = mix((70, 110, 52), (96, 140, 66), 0.35 + 0.5 * ((k * 7 + int(gph * 9)) % 3) / 2)
-            segment(painter, cam, V3(gx, gy, h), mid, base_c, 2, layer=3)
-            segment(painter, cam, mid, tip, add_light(base_c, 0.16), 2, layer=3)
-    for (rx, ry, rh, cattail, ph2) in props["reeds"]:     # 芦苇与香蒲
-        sway = math.sin(t * 0.9 + ph2) * 3.0
-        base = V3(rx, ry, h)
-        mid = V3(rx + sway * 0.45, ry + 1.5, h + rh * 0.55)
-        tip = V3(rx + sway, ry, h + rh)
-        limb(painter, cam, base, mid, 1.7, (56, 100, 48), taper=0.72, layer=3)
-        limb(painter, cam, mid, tip, 1.22, (96, 146, 68), taper=0.34, layer=3)
-        blade_mid = V3(rx + sway * 0.5 - 5, ry - 3, h + rh * 0.42)
-        limb(painter, cam, base, blade_mid, 1.1, (74, 120, 58), taper=0.10, layer=3)
-        if cattail:                                       # 香蒲穗: 锥形圆柱 + 受光面
-            c0 = V3(rx + sway, ry, h + rh - 15)
-            c1 = V3(rx + sway, ry, h + rh - 3)
-            limb(painter, cam, c0, c1, 2.9, (84, 54, 32), taper=1.0, layer=3)
-            limb(painter, cam, V3(c0.x - 0.7, c0.y - 0.7, c0.z + 2),
-                 V3(c1.x - 0.7, c1.y - 0.7, c1.z - 2), 1.1,
-                 add_light((84, 54, 32), 0.22), taper=0.9, layer=3)
-            limb(painter, cam, c1, V3(rx + sway, ry, h + rh + 1.5), 0.8,
-                 (128, 96, 58), taper=0.3, layer=3)
+    """会随风摇曳的岸边植物：扇形草丛、三段弧弯芦苇、宽叶莎草与绒毛香蒲。"""
+    # 草丛: 4 片弯曲锥形草叶
+    for (gx, gy), gh, gph in props["grass"]:
+        gz = _terrain_height_at(gx, gy) - 0.5
+        for k in range(4):
+            a = gph + k * 0.55 - 0.9
+            lean = 0.55 + 0.35 * math.sin(t * 0.75 + gph + k * 0.6)
+            mid = V3(gx + math.cos(a) * 4.2 * lean, gy + math.sin(a) * 4.2 * lean,
+                     gz + gh * 0.58)
+            tip = V3(gx + math.cos(a) * 7.6 * lean, gy + math.sin(a) * 7.6 * lean,
+                     gz + gh)
+            col = mix((68, 112, 48), (112, 156, 72), ((k * 5 + int(gph * 7)) % 4) / 3.0)
+            segment(painter, cam, V3(gx, gy, gz), mid, col, 2, layer=Painter.BANK)
+            segment(painter, cam, mid, tip, add_light(col, 0.18), 1, layer=Painter.BANK)
+
+    # 芦苇与香蒲: 优雅三段弧弯茎 + 宽叶带 + 饱满香蒲穗或芦花穗
+    for (rx, ry, rh, cattail, plume, ph2) in props["reeds"]:
+        rz = _terrain_height_at(rx, ry) - 0.5
+        sway = math.sin(t * 0.95 + ph2 + rx * 0.008) * 4.0
+        sway_y = math.cos(t * 0.75 + ph2) * 1.8
+        base = V3(rx, ry, rz)
+        p1 = V3(rx + sway * 0.22, ry + sway_y * 0.22, rz + rh * 0.38)
+        p2 = V3(rx + sway * 0.60, ry + sway_y * 0.60, rz + rh * 0.74)
+        tip = V3(rx + sway, ry + sway_y, rz + rh)
+
+        limb(painter, cam, base, p1, 1.55, (60, 104, 48), taper=0.80, layer=Painter.BANK)
+        limb(painter, cam, p1, p2, 1.24, (78, 126, 58), taper=0.72, layer=Painter.BANK)
+        limb(painter, cam, p2, tip, 0.90, (108, 152, 68), taper=0.32, layer=Painter.BANK)
+
+        # 优雅外弯的宽叶扁带
+        ba = ph2 * 1.7
+        bx, by = math.cos(ba), math.sin(ba)
+        b_mid = V3(rx + sway * 0.3 + bx * 5.5, ry + by * 5.5, rz + rh * 0.42)
+        b_tip = V3(rx + sway * 0.5 + bx * 11.5, ry + by * 11.5, rz + rh * 0.28)
+        limb(painter, cam, p1.lerp(base, 0.4), b_mid, 1.15, (76, 124, 56), taper=0.65, layer=Painter.BANK)
+        limb(painter, cam, b_mid, b_tip, 0.75, (104, 150, 68), taper=0.10, layer=Painter.BANK)
+
+        if cattail:
+            c0 = p2.lerp(tip, 0.42)
+            c1 = p2.lerp(tip, 0.88)
+            limb(painter, cam, c0, c1, 2.75, (86, 52, 30), taper=0.96, layer=Painter.BANK)
+            limb(painter, cam, c1, V3(tip.x, tip.y, tip.z + 2.5), 0.70,
+                 (138, 104, 62), taper=0.25, layer=Painter.BANK)
+        elif plume:
+            # 淡金白羽毛芦苇花穗
+            for k in range(3):
+                fa = ph2 + k * 0.45 - 0.45
+                pt = V3(tip.x + math.cos(fa) * 4.5, tip.y + math.sin(fa) * 4.5, tip.z + 4.0)
+                limb(painter, cam, p2.lerp(tip, 0.75), pt, 1.35, (214, 202, 166),
+                     taper=0.25, layer=Painter.BANK)
